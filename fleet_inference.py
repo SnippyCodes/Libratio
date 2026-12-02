@@ -10,14 +10,19 @@ Usage:
     export HF_TOKEN="your_api_key"
     python fleet_inference.py
 """
+import argparse
 import os
 import re
 import json
 import uuid
 import httpx
 from datetime import datetime, timezone
-from openai import OpenAI
 from dotenv import load_dotenv
+
+try:
+    from openai import OpenAI
+except ImportError:
+    OpenAI = None
 
 # Load environment variables from .env file
 load_dotenv()
@@ -25,6 +30,9 @@ load_dotenv()
 # Config
 API_BASE_URL = os.getenv("API_BASE_URL", "https://api.openai.com/v1")
 MODEL_NAME = os.getenv("MODEL_NAME", "llama-3.3-70b-versatile")
+HF_MODEL_URL = os.getenv("HF_MODEL_URL", "https://router.huggingface.co/v1")
+HF_BASE_URL = HF_MODEL_URL.removesuffix("/chat/completions").rstrip("/")
+HF_MODEL_NAME = os.getenv("HF_MODEL_NAME", "SnippyCodes/libratio-fleet-llama3-grpo:featherless-ai")
 HF_TOKEN = os.getenv("HF_TOKEN")
 
 if HF_TOKEN is None:
@@ -40,7 +48,9 @@ FLEET_URL = f"{ENV_URL}/fleet"
 _client_cache = {}
 
 
-def _get_openai_client(api_key: str, base_url: str) -> OpenAI:
+def _get_openai_client(api_key: str, base_url: str):
+    if OpenAI is None:
+        raise ImportError("openai package is required for LLM API calls (pip install -r requirements-extras.txt)")
     key = (base_url, api_key)
     if key not in _client_cache:
         _client_cache[key] = OpenAI(api_key=api_key, base_url=base_url)
@@ -167,10 +177,18 @@ RESPOND WITH: {"reasoning": "detailed explanation of why recovery will be stable
 }
 
 
-def call_llm(system_prompt: str, observation: dict, conversation_history: list = None, task_id: str = None) -> dict:
+def call_llm(
+    system_prompt: str,
+    observation: dict,
+    conversation_history: list = None,
+    task_id: str = None,
+    model_override: str = None,
+    base_url_override: str = None,
+    api_key_override: str = None,
+) -> dict:
     """Call the LLM with the observation and return parsed JSON action."""
-    # Route to local Arm64 inference engine if configured
-    if USE_LOCAL_ARM_ENGINE and local_arm_engine:
+    # Route to local Arm64 inference engine if configured and no remote model is forced
+    if USE_LOCAL_ARM_ENGINE and local_arm_engine and model_override is None:
         history_context = ""
         if conversation_history:
             history_context = "\nConversation History:\n" + "\n".join(f"{m['role']}: {m['content']}" for m in conversation_history) + "\n"
@@ -188,15 +206,26 @@ def call_llm(system_prompt: str, observation: dict, conversation_history: list =
     user_msg = f"Current environment state:\n{json.dumps(observation, indent=2, default=str)}\n\nProvide your action as JSON."
     messages.append({"role": "user", "content": user_msg})
 
-    # Dynamic routing: use custom model for precision/recovery, Groq for oversight/resource
-    current_model = MODEL_NAME
-    current_base_url = API_BASE_URL
-    current_api_key = os.getenv("HF_TOKEN")
+    # Dynamic routing: custom HF model for precision/recovery when HF_TOKEN is set, Groq for oversight/resource
+    hf_env_token = os.getenv("HF_TOKEN")
+    has_hf_token = bool(hf_env_token and hf_env_token != "not-needed")
 
-    if task_id in ["fleet_oversight", "fleet_resource"] or "groq.com" in current_base_url:
+    if model_override:
+        current_model = model_override
+        current_base_url = base_url_override or API_BASE_URL
+        current_api_key = api_key_override or (hf_env_token if "huggingface.co" in current_base_url else os.getenv("GROQ_API_KEY"))
+    elif task_id in ["fleet_oversight", "fleet_resource"] or "groq.com" in API_BASE_URL:
         current_model = os.environ.get("MODEL_NAME", "llama-3.3-70b-versatile")
         current_base_url = "https://api.groq.com/openai/v1"
         current_api_key = os.getenv("GROQ_API_KEY")
+    elif task_id in ["fleet_precision", "fleet_recovery"] and has_hf_token:
+        current_model = HF_MODEL_NAME
+        current_base_url = HF_BASE_URL
+        current_api_key = hf_env_token
+    else:
+        current_model = MODEL_NAME
+        current_base_url = API_BASE_URL
+        current_api_key = hf_env_token
 
     if not current_api_key:
         raise ValueError(f"Required API key not found in environment for {current_base_url}")
@@ -374,8 +403,159 @@ def run_fleet_task(task_id: str):
     return score, steps
 
 
+def _evaluate_policy_local(task_id: str, scenario_id: str, policy_fn, episodes: int) -> dict:
+    """Run N episodes directly against FleetEnvironment and return summary stats."""
+    from environment.fleet_env import FleetEnvironment
+
+    env = FleetEnvironment()
+    scores = []
+    for _ in range(episodes):
+        obs = env.reset(task_id, scenario_id=scenario_id)
+        ep_rewards = []
+        done = False
+        while not done:
+            action = policy_fn(obs)
+            res = env.step(action)
+            ep_rewards.append(clamp_reward(res["reward"]["score"]))
+            obs = res.get("observation")
+            done = res["done"]
+        scores.append(clamp_reward(sum(ep_rewards) / max(len(ep_rewards), 1)))
+
+    passes = sum(1 for s in scores if s >= 0.60)
+    return {
+        "mean_score": round(sum(scores) / max(len(scores), 1), 4),
+        "min_score": round(min(scores), 4),
+        "max_score": round(max(scores), 4),
+        "pass_rate_pct": round(100.0 * passes / max(len(scores), 1), 1),
+        "episodes": len(scores),
+    }
+
+
+def run_eval(
+    task_id: str = "fleet_precision",
+    scenarios: list = None,
+    episodes: int = 3,
+    baselines_only: bool = False,
+    trained_model: str = None,
+    base_model: str = None,
+    output_path: str = "results/eval_comparison.json",
+    llm_caller=None,
+) -> dict:
+    """Compare trained GRPO model against random, greedy, and optional base LLM baselines."""
+    from train_fleet import greedy_policy, random_policy
+
+    eval_scenarios = scenarios or ["small_fleet", "oversubscribed_fleet", "google_tpu_fleet"]
+    agents = {
+        "Random Baseline": random_policy,
+        "Greedy Baseline": greedy_policy,
+    }
+
+    caller = llm_caller or call_llm
+    system_prompt = FLEET_PROMPTS[task_id]
+
+    if not baselines_only:
+        t_model = trained_model or HF_MODEL_NAME
+        t_base_url = HF_BASE_URL if "huggingface.co" in HF_BASE_URL else API_BASE_URL
+        t_key = os.getenv("HF_TOKEN")
+
+        def trained_policy(obs):
+            act = caller(
+                system_prompt,
+                obs,
+                task_id=task_id,
+                model_override=t_model,
+                base_url_override=t_base_url,
+                api_key_override=t_key,
+            )
+            return act if isinstance(act, dict) else {}
+
+        agents[f"Trained ({t_model})"] = trained_policy
+
+        if base_model:
+            b_url = API_BASE_URL
+            b_key = os.getenv("GROQ_API_KEY") if "groq.com" in b_url else os.getenv("HF_TOKEN")
+
+            def base_policy(obs):
+                act = caller(
+                    system_prompt,
+                    obs,
+                    task_id=task_id,
+                    model_override=base_model,
+                    base_url_override=b_url,
+                    api_key_override=b_key,
+                )
+                return act if isinstance(act, dict) else {}
+
+            agents[f"Base ({base_model})"] = base_policy
+
+    by_scenario = {}
+    overall = {}
+
+    for agent_name, policy_fn in agents.items():
+        all_means = []
+        all_passes = []
+        for scen in eval_scenarios:
+            stats = _evaluate_policy_local(task_id, scen, policy_fn, episodes)
+            by_scenario.setdefault(scen, {})[agent_name] = stats
+            all_means.append(stats["mean_score"])
+            all_passes.append(stats["pass_rate_pct"])
+
+        overall[agent_name] = {
+            "mean_score": round(sum(all_means) / max(len(all_means), 1), 4),
+            "pass_rate_pct": round(sum(all_passes) / max(len(all_passes), 1), 1),
+            "scenarios": len(eval_scenarios),
+            "episodes_per_scenario": episodes,
+        }
+
+    report = {
+        "task_id": task_id,
+        "scenarios": eval_scenarios,
+        "by_scenario": by_scenario,
+        "overall": overall,
+    }
+
+    if output_path:
+        out_dir = os.path.dirname(output_path)
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        with open(output_path, "w", encoding="utf-8") as fh:
+            json.dump(report, fh, indent=2)
+
+    print(f"\n{'='*68}")
+    print(f"EVALUATION COMPARISON (task={task_id}, episodes/scenario={episodes})")
+    print(f"{'='*68}")
+    print(f"{'Agent':<38} {'Mean':>8} {'Pass%':>8} {'Scenarios':>10}")
+    print("-" * 68)
+    for agent_name, st in overall.items():
+        print(f"{agent_name:<38} {st['mean_score']:>8.3f} {st['pass_rate_pct']:>7.1f}% {st['scenarios']:>10}")
+    return report
+
+
 def main():
-    """Run all fleet tasks or a specific one."""
+    """Run fleet inference or automated baseline vs trained evaluation."""
+    parser = argparse.ArgumentParser(description="Libratio Fleet multi-agent inference and eval")
+    parser.add_argument("--eval", action="store_true", help="Compare baselines vs trained model across scenarios")
+    parser.add_argument("--baselines-only", action="store_true", help="Run only offline random + greedy baselines in --eval")
+    parser.add_argument("--task", default=os.environ.get("TASK_ID"), help="Task ID (e.g. fleet_precision)")
+    parser.add_argument("--scenarios", nargs="+", default=None, help="Scenarios to evaluate in --eval mode")
+    parser.add_argument("--episodes", type=int, default=3, help="Episodes per scenario in --eval mode")
+    parser.add_argument("--trained-model", default=None, help="Override trained model ID")
+    parser.add_argument("--base-model", default=None, help="Optional base model ID to compare against")
+    parser.add_argument("--output", default="results/eval_comparison.json", help="Eval report JSON output path")
+    args = parser.parse_args()
+
+    if args.eval:
+        run_eval(
+            task_id=args.task or "fleet_precision",
+            scenarios=args.scenarios,
+            episodes=args.episodes,
+            baselines_only=args.baselines_only,
+            trained_model=args.trained_model,
+            base_model=args.base_model,
+            output_path=args.output,
+        )
+        return
+
     # Initialize AWS DynamoDB Tables
     try:
         from environment.aws_database import create_aws_tables
@@ -383,7 +563,7 @@ def main():
     except Exception as e:
         print(f"[WARN] Failed to initialize AWS tables: {e}")
 
-    task_id = os.environ.get("TASK_ID")
+    task_id = args.task
 
     if task_id:
         tasks = [task_id]

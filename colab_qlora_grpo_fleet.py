@@ -255,44 +255,30 @@ from datetime import datetime
 os.makedirs("./results", exist_ok=True)
 history = trainer.state.log_history
 
-steps = []
-rewards = []
-losses = []
-
+# Merge all log entries sharing the same training step so LR, loss, reward,
+# and completion length stay aligned even when logged in separate events.
+by_step = {}
 for log in history:
-    if "step" in log:
-        s = log["step"]
-        if "reward" in log:
-            steps.append(s)
-            rewards.append(log["reward"])
-        if "loss" in log:
-            # Match step for loss
-            if s not in steps:
-                steps.append(s)
-            # Find the index of this step
-            idx = steps.index(s)
-            # Extend lists if necessary
-            while len(losses) <= idx:
-                losses.append(None)
-            losses[idx] = log["loss"]
+    if "step" not in log:
+        continue
+    s = log["step"]
+    entry = by_step.setdefault(s, {})
+    entry.update(log)
 
-# Clean up lists to be same length for plotting
 plot_steps = []
 plot_rewards = []
 plot_losses = []
 plot_lrs = []
 plot_lengths = []
 
-for i in range(len(steps)):
-    if i < len(rewards) and i < len(losses) and rewards[i] is not None and losses[i] is not None:
-        plot_steps.append(steps[i])
-        plot_rewards.append(rewards[i])
-        plot_losses.append(losses[i])
-        
-        # Try to extract LR and Completion Length if they exist
-        lr = history[i].get("learning_rate", 0)
-        cl = history[i].get("completion_length", 0)
-        plot_lrs.append(lr)
+for s in sorted(by_step):
+    entry = by_step[s]
+    if entry.get("reward") is not None and entry.get("loss") is not None:
+        plot_steps.append(s)
+        plot_rewards.append(entry["reward"])
+        plot_losses.append(entry["loss"])
+        plot_lrs.append(entry.get("learning_rate", 0.0))
+        cl = entry.get("completion_length", entry.get("completions/mean_length", 0.0))
         plot_lengths.append(cl)
 
 if plot_steps:

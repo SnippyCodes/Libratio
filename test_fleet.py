@@ -149,3 +149,61 @@ def test_invalid_inputs_never_crash():
     assert kernel._latencies.maxlen == 10_000
     score, _ = score_precision_layer("ffn", "INVALID")
     assert score == 0.01
+
+
+def test_training_log_metric_alignment(tmp_path):
+    import json
+    from generate_training_graphs import load_training_metrics
+
+    log_file = tmp_path / "training_logs.json"
+    # Simulate separate TRL reward and loss events for the same step
+    log_file.write_text(
+        json.dumps([
+            {"step": 10, "reward": 0.42, "completions/mean_length": 280},
+            {"step": 10, "loss": 1.25, "learning_rate": 2e-5},
+            {"step": 20, "loss": 0.65, "learning_rate": 1e-5},
+            {"step": 20, "reward": 0.88, "completion_length": 254},
+        ]),
+        encoding="utf-8",
+    )
+    metrics = load_training_metrics(str(log_file))
+    assert metrics["steps"] == [10, 20]
+    assert metrics["rewards"] == [0.42, 0.88]
+    assert metrics["losses"] == [1.25, 0.65]
+    assert metrics["learning_rates"] == [2e-5, 1e-5]
+    assert metrics["completion_lengths"] == [280.0, 254.0]
+
+
+def test_eval_comparison_mode(tmp_path):
+    from fleet_inference import run_eval
+
+    def mock_hardware_aware_llm(_sys, obs, **_kw):
+        prec = obs.get("available_precisions", [])
+        ffn = "INT8" if "INT8" in prec and "FP8" not in prec else "FP8"
+        return {
+            "precision_strategy": {
+                "embedding": "FP32",
+                "attention": "BF16",
+                "ffn": ffn,
+                "layernorm": "BF16",
+                "output": "FP32",
+            },
+            "reasoning": "mock eval",
+        }
+
+    out_path = tmp_path / "eval.json"
+    report = run_eval(
+        task_id="fleet_precision",
+        scenarios=["small_fleet", "google_tpu_fleet"],
+        episodes=1,
+        baselines_only=False,
+        trained_model="mock-grpo",
+        output_path=str(out_path),
+        llm_caller=mock_hardware_aware_llm,
+    )
+    assert out_path.exists()
+    assert "Random Baseline" in report["overall"]
+    assert "Greedy Baseline" in report["overall"]
+    assert "Trained (mock-grpo)" in report["overall"]
+    assert report["overall"]["Trained (mock-grpo)"]["mean_score"] > 0.80
+
