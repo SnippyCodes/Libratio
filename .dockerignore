@@ -29,8 +29,10 @@ results/
 *.code-workspace
 scratch/
 
-# Notebooks
+# Notebooks & static docs assets not needed at runtime
 notebooks/
+images/
+test_*.py
 
 # OS cruft
 .DS_Store

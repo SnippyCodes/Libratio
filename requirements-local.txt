@@ -1,0 +1,6 @@
+# Local development dependencies (including GGUF compiling)
+# Install via: pip install -r requirements-local.txt
+# To enable ARM NEON acceleration:
+# CMAKE_ARGS="-DLLAMA_NEON=ON -DLLAMA_F16C=ON -DLLAMA_AVX512=OFF" pip install --force-reinstall --no-cache-dir llama-cpp-python
+
+llama-cpp-python>=0.2.55

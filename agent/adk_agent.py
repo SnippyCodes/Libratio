@@ -23,10 +23,12 @@ Requirements:
 """
 
 import asyncio
+import contextvars
 import json
+import logging
 import os
 import sys
-import logging
+import threading
 from typing import Optional
 
 from dotenv import load_dotenv
@@ -50,20 +52,9 @@ except ImportError as e:
 # ── Config ──────────────────────────────────────────────────────────────────
 MONGO_URI = os.getenv("MONGO_URI", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-
-# Use Vertex AI if GCP project is configured, otherwise AI Studio (free)
 USE_VERTEX_AI = os.getenv("GOOGLE_GENAI_USE_VERTEXAI", "FALSE").upper() == "TRUE"
-
-if not USE_VERTEX_AI:
-    # Unset Vertex AI env variables in Python to force the SDK to use the API key
-    os.environ.pop("GOOGLE_CLOUD_PROJECT", None)
-    os.environ.pop("GOOGLE_CLOUD_LOCATION", None)
-    print("AI Studio mode enabled (Vertex AI environment variables cleared)")
-
-# Model — Gemini 2.0 Flash is fast and free-tier friendly
 ADK_MODEL = os.getenv("ADK_MODEL", "gemini-2.0-flash")
 
-logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("libratio.adk")
 
 
@@ -151,17 +142,25 @@ def get_mongodb_mcp_toolset() -> "McpToolset | None":
 # Gemini can call these to interact with the physics-based RL environment.
 # ═══════════════════════════════════════════════════════════════════════════
 
-# Module-level fleet env instance (created lazily)
-_fleet_env_instance = None
+_fleet_env_var: contextvars.ContextVar[Optional[object]] = contextvars.ContextVar(
+    "adk_fleet_env", default=None
+)
+_last_step_score_var: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
+    "adk_last_step_score", default=None
+)
+_fallback_fleet_env = None
 
 
 def _fleet_env():
-    global _fleet_env_instance
-    if _fleet_env_instance is None:
+    env = _fleet_env_var.get()
+    if env is not None:
+        return env
+    global _fallback_fleet_env
+    if _fallback_fleet_env is None:
         sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         from environment.fleet_env import FleetEnvironment
-        _fleet_env_instance = FleetEnvironment()
-    return _fleet_env_instance
+        _fallback_fleet_env = FleetEnvironment()
+    return _fallback_fleet_env
 
 
 def reset_fleet_environment(task_id: str) -> dict:
@@ -211,6 +210,7 @@ def step_fleet_environment(action_json: str) -> dict:
         action = json.loads(action_json)
         result = _fleet_env().step(action)
         score = max(0.01, min(0.99, float(result["reward"]["score"])))
+        _last_step_score_var.set(score)
         logger.info(f"[Tool] step_fleet_environment: score={score:.3f}")
         return {
             "success": True,
@@ -281,13 +281,24 @@ def get_fleet_physics_tools() -> list:
 # Gemini calls them exactly like MCP tools — same purpose, same data.
 # ═══════════════════════════════════════════════════════════════════════════
 
+_adk_mongo_client = None
+_adk_mongo_lock = threading.Lock()
+
+
 def _get_mongo_db():
-    """Get a pymongo database connection (reuses existing MONGO_URI)."""
+    """Get a shared pymongo database handle (reuses one MongoClient pool)."""
+    global _adk_mongo_client
+    if not MONGO_URI:
+        return None
     try:
         import certifi
         from pymongo import MongoClient
-        client = MongoClient(MONGO_URI, tlsCAFile=certifi.where(), serverSelectionTimeoutMS=5000)
-        return client["libratio"]
+        with _adk_mongo_lock:
+            if _adk_mongo_client is None:
+                _adk_mongo_client = MongoClient(
+                    MONGO_URI, tlsCAFile=certifi.where(), serverSelectionTimeoutMS=5000
+                )
+        return _adk_mongo_client["libratio"]
     except Exception as e:
         logger.warning(f"MongoDB connection failed: {e}")
         return None
@@ -345,9 +356,13 @@ def log_run_to_mongodb(task_id: str, score: float, action_json: str, reasoning: 
     try:
         import json as _json
         from datetime import datetime, timezone
+        score_val = float(score)
         doc = {
             "task_id": task_id,
-            "score": score,
+            "model_name": ADK_MODEL,
+            "model_id": ADK_MODEL,
+            "score": score_val,
+            "success": score_val >= 0.60,
             "action": _json.loads(action_json) if isinstance(action_json, str) else action_json,
             "reasoning": reasoning,
             "agent": "libratio_fleet_commander_adk",
@@ -439,13 +454,16 @@ async def run_fleet_task_with_adk(task_id: str = "fleet_precision") -> dict:
     logger.info(f"  Model: {ADK_MODEL} | MongoDB: enabled | Physics: enabled")
     logger.info(f"{'='*60}")
 
-    # ── Step 1: Build tools ──────────────────────────────────────────────
-    # Try MCP first (ideal for hackathon), fallback to pymongo tools (always works)
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from environment.fleet_env import FleetEnvironment
+
+    env_token = _fleet_env_var.set(FleetEnvironment())
+    score_token = _last_step_score_var.set(None)
+
     mongo_mcp = get_mongodb_mcp_toolset()
     physics_tools = get_fleet_physics_tools()
     mongo_fallback_tools = get_mongodb_fallback_tools()
 
-    # Assemble: MCP toolset (if available) + pymongo fallback + physics tools
     all_tools = physics_tools + mongo_fallback_tools
     mongodb_mode = "pymongo (ADK FunctionTool)"
     if mongo_mcp:
@@ -454,34 +472,24 @@ async def run_fleet_task_with_adk(task_id: str = "fleet_precision") -> dict:
 
     logger.info(f"MongoDB mode: {mongodb_mode}")
 
-    # ── Step 2: Create the ADK Agent ─────────────────────────────────────
-    # This is the "Google Cloud Agent Builder" code-first integration
     agent = Agent(
-        model=ADK_MODEL,                          # Gemini 2.0 Flash
+        model=ADK_MODEL,
         name="libratio_fleet_commander",
         instruction=FLEET_AGENT_INSTRUCTION,
         tools=all_tools,
     )
 
-    logger.info(f"Agent created: model={ADK_MODEL}, tools={len(all_tools)}")
-
-    # ── Step 3: Create InMemoryRunner (ADK 2.2.0 simplified API) ─────────
-    # InMemoryRunner bundles the agent + session service together
     runner = InMemoryRunner(
         agent=agent,
         app_name="libratio_fleet",
     )
 
-    # ── Step 4: Create a session ──────────────────────────────────────────
     session = await runner.session_service.create_session(
         app_name="libratio_fleet",
         user_id="fleet_commander",
     )
     session_id = session.id
 
-    logger.info(f"Session created: {session_id}")
-
-    # ── Step 5: Build the task prompt ──────────────────────────────────────
     task_prompt = f"""
 Run a complete Libratio fleet task: {task_id}
 
@@ -498,83 +506,82 @@ Target reward: > 0.85
 Database: libratio | Collections: trajectories (read), runs (write)
 """
 
-    # ── Step 6: Run the agent (with retry for rate limits) ──────────────
     mongo_tools_called = []
     physics_tools_called = []
     final_text = ""
     final_score = 0.0
     event_count = 0
 
-    max_retries = 3
-    for attempt in range(max_retries):
-        try:
-            async for event in runner.run_async(
-                user_id="fleet_commander",
-                session_id=session_id,
-                new_message=genai_types.Content(
-                    role="user",
-                    parts=[genai_types.Part(text=task_prompt)],
-                ),
-            ):
-                event_count += 1
-
-                # Track tool calls for demo visibility
-                if hasattr(event, "content") and event.content:
-                    for part in event.content.parts:
-                        # Detect function calls (tool invocations)
-                        if hasattr(part, "function_call") and part.function_call:
-                            tool_name = part.function_call.name
-                            logger.info(f"  [Tool called] {tool_name}")
-
-                            # Categorize which type of tool was used
-                            mongo_keywords = ["find", "aggregate", "insert", "collection", "mongo",
-                                              "vector_search", "count", "query_mongodb", "log_run"]
-                            physics_keywords = ["fleet", "precision", "physics", "reset", "step", "compute"]
-
-                            if any(kw in tool_name.lower() for kw in mongo_keywords):
-                                mongo_tools_called.append(tool_name)
-                            elif any(kw in tool_name.lower() for kw in physics_keywords):
-                                physics_tools_called.append(tool_name)
-                            else:
-                                physics_tools_called.append(tool_name)
-
-                        # Capture final text response
-                        if hasattr(part, "text") and part.text:
-                            final_text += part.text
-
-                # Detect final response event
-                if hasattr(event, "is_final_response") and callable(event.is_final_response):
-                    if event.is_final_response():
-                        logger.info("  [Final response received]")
-
-            # If we got here, agent completed successfully
-            break
-
-        except Exception as e:
-            error_msg = str(e)
-            if "429" in error_msg or "RESOURCE_EXHAUSTED" in error_msg:
-                wait_time = 35 * (attempt + 1)  # 35s, 70s, 105s
-                logger.warning(f"  Rate limited (attempt {attempt+1}/{max_retries}). Waiting {wait_time}s...")
-                await asyncio.sleep(wait_time)
-                # Create a new session for retry (old one may be stale)
-                session = await runner.session_service.create_session(
-                    app_name="libratio_fleet",
+    try:
+        max_retries = 3
+        for attempt in range(max_retries):
+            try:
+                async for event in runner.run_async(
                     user_id="fleet_commander",
-                )
-                session_id = session.id
-            else:
-                logger.error(f"ADK agent run error: {e}")
-                raise
+                    session_id=session_id,
+                    new_message=genai_types.Content(
+                        role="user",
+                        parts=[genai_types.Part(text=task_prompt)],
+                    ),
+                ):
+                    event_count += 1
 
-    # Try to extract score from final text
-    import re
-    score_matches = re.findall(r'score[:\s=]+([0-9.]+)', final_text.lower())
-    if score_matches:
-        try:
-            final_score = float(score_matches[-1])
-            final_score = max(0.01, min(0.99, final_score))
-        except ValueError:
-            final_score = 0.5
+                    if hasattr(event, "content") and event.content:
+                        for part in event.content.parts:
+                            if hasattr(part, "function_call") and part.function_call:
+                                tool_name = part.function_call.name
+                                logger.info(f"  [Tool called] {tool_name}")
+
+                                mongo_keywords = ["find", "aggregate", "insert", "collection", "mongo",
+                                                  "vector_search", "count", "query_mongodb", "log_run"]
+                                if any(kw in tool_name.lower() for kw in mongo_keywords):
+                                    mongo_tools_called.append(tool_name)
+                                else:
+                                    physics_tools_called.append(tool_name)
+
+                            if hasattr(part, "text") and part.text:
+                                final_text += part.text
+
+                    if hasattr(event, "is_final_response") and callable(event.is_final_response):
+                        if event.is_final_response():
+                            logger.info("  [Final response received]")
+
+                break
+
+            except Exception as e:
+                error_msg = str(e)
+                if "429" in error_msg or "RESOURCE_EXHAUSTED" in error_msg:
+                    wait_time = 35 * (attempt + 1)
+                    logger.warning(f"  Rate limited (attempt {attempt+1}/{max_retries}). Waiting {wait_time}s...")
+                    await asyncio.sleep(wait_time)
+                    session = await runner.session_service.create_session(
+                        app_name="libratio_fleet",
+                        user_id="fleet_commander",
+                    )
+                    session_id = session.id
+                else:
+                    logger.error(f"ADK agent run error: {e}")
+                    raise
+
+        recorded_score = _last_step_score_var.get()
+        if recorded_score is not None:
+            final_score = recorded_score
+        else:
+            import re
+            score_matches = re.findall(r'score[:\s=]+([0-9]+(?:\.[0-9]+)?)', final_text.lower())
+            if score_matches:
+                try:
+                    final_score = max(0.01, min(0.99, float(score_matches[-1])))
+                except ValueError:
+                    final_score = 0.01
+    finally:
+        if mongo_mcp is not None and hasattr(mongo_mcp, "close"):
+            try:
+                await mongo_mcp.close()
+            except Exception:
+                pass
+        _fleet_env_var.reset(env_token)
+        _last_step_score_var.reset(score_token)
 
     result = {
         "task_id": task_id,

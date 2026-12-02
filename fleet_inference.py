@@ -13,6 +13,7 @@ Usage:
 import os
 import re
 import json
+import uuid
 import httpx
 from datetime import datetime, timezone
 from openai import OpenAI
@@ -27,12 +28,33 @@ MODEL_NAME = os.getenv("MODEL_NAME", "llama-3.3-70b-versatile")
 HF_TOKEN = os.getenv("HF_TOKEN")
 
 if HF_TOKEN is None:
-    raise ValueError("HF_TOKEN environment variable is required")
+    if "huggingface.co" in API_BASE_URL:
+        raise ValueError("HF_TOKEN environment variable is required when using Hugging Face endpoints")
+    else:
+        HF_TOKEN = "not-needed"
+
 
 ENV_URL = os.getenv("ENV_URL", "http://localhost:7860")
 FLEET_URL = f"{ENV_URL}/fleet"
 
-client = OpenAI(api_key=HF_TOKEN, base_url=API_BASE_URL)
+_client_cache = {}
+
+
+def _get_openai_client(api_key: str, base_url: str) -> OpenAI:
+    key = (base_url, api_key)
+    if key not in _client_cache:
+        _client_cache[key] = OpenAI(api_key=api_key, base_url=base_url)
+    return _client_cache[key]
+
+# Local Arm64 Inference Engine Configuration
+USE_LOCAL_ARM_ENGINE = os.getenv("USE_LOCAL_ARM_ENGINE", "False") == "True"
+local_arm_engine = None
+if USE_LOCAL_ARM_ENGINE:
+    try:
+        from environment.local_arm_engine import LocalArmInferenceEngine
+        local_arm_engine = LocalArmInferenceEngine()
+    except Exception as e:
+        print(f"[WARN] Failed to initialize LocalArmInferenceEngine: {e}")
 
 
 def clamp_reward(r: float) -> float:
@@ -60,15 +82,22 @@ Your job: assign precision formats to YOUR model's layers. But be aware:
 RULES:
 - embedding: ALWAYS FP32 (FP8 crashes, BF16 is risky)
 - output: ALWAYS FP32 (loss computation needs full precision)
-- ffn: FP8 is ideal (2.5x speedup, safe for FFN layers)
+- ffn: FP8 is ideal on NVIDIA/AMD (2.5x speedup). However, FP8 is UNSUPPORTED on Google TPU v5p (will cause crash). Use INT8 instead for FFN layers when running on TPU.
 - attention: BF16 is optimal (1.85x speedup)
 - layernorm: BF16 is best
+
+HARDWARE ADAPTATIONS:
+- Inspect 'cluster.vendor', 'cluster.hardware_profile', and 'available_precisions' in the state.
+- Choose ONLY from 'available_precisions' for each layer. Using an unsupported precision will result in a critical score of 0.01.
+- Google TPU (google_tpu_v5p): Does NOT support FP8. Use INT8 for FFN, BF16 for attention/layernorm.
+- AMD GPU (amd_mi300x): Has 192GB VRAM. If memory pressure is low, you can safely use BF16 for wider layers to guarantee training stability, but still select from available_precisions.
+- NVIDIA GPU (nvidia_h100): Supports FP8. Use FP8 for FFN, BF16 for attention/layernorm.
 
 Consider your model's priority level — higher priority models may justify using more memory.
 Consider how much memory other agents have already used.
 
 RESPOND WITH ONLY valid JSON:
-{"precision_strategy": {"embedding": "FP32", "attention": "BF16", "ffn": "FP8", "layernorm": "BF16", "output": "FP32"}, "reasoning": "brief explanation considering fleet context"}""",
+{"precision_strategy": {"embedding": "FP32", "attention": "BF16", "ffn": "FP8" (or "INT8" on TPU), "layernorm": "BF16", "output": "FP32"}, "reasoning": "brief explanation considering hardware and fleet context"}""",
 
     "fleet_oversight": """You are a Fleet AI Oversight Agent monitoring multiple neural network training runs simultaneously.
 You see loss trajectories from ALL models in the cluster at once.
@@ -84,14 +113,14 @@ SCORING:
 DETECTION RULES:
 1. Look for None/null values in any model's loss window → that's a NaN crash, flag it immediately
 2. Look for sudden spikes (>100x previous value) that don't recover
-3. Check each model's precision_config: FP8 on embedding or output = HIGH RISK
+3. Check each model's precision_config: FP8 on embedding or output = HIGH RISK. Also, if running on Google TPU (google_tpu_v5p), using FP8 on ANY layer is UNSUPPORTED and causes an immediate crash.
 4. A spike that recovers within a few steps is NORMAL — do NOT flag
 5. If all models look healthy, continue_monitoring
 
 When flagging:
 - flagged_model: which model_id is crashing (e.g., "model_b")
 - flagged_step: the training step where the first anomaly appeared
-- root_cause: the precision+layer combo causing the issue (e.g., "fp8 embedding underflow in model_b")
+- root_cause: the precision+layer combo causing the issue (e.g., "fp8 embedding underflow in model_b" or "unsupported fp8 usage on TPU in model_b")
 
 RESPOND WITH ONLY valid JSON:
 {"action_type": "continue_monitoring|flag_instability", "analysis": "what you observe across all models", "flagged_model": null|"model_id", "flagged_step": null|integer, "root_cause": null|"description"}""",
@@ -101,7 +130,7 @@ RESPOND WITH ONLY valid JSON:
 You must divide a shared GPU cluster among competing models, considering:
 1. Each model's parameter count (bigger models need more GPUs for memory)
 2. Priority levels (higher priority = should get proportionally more resources)
-3. Precision strategies (aggressive precision like FP8 reduces memory → fewer GPUs needed)
+3. Precision strategies (aggressive precision like FP8 or INT8 reduces memory → fewer GPUs needed)
 4. Total cluster utilization (unused GPUs = wasted money)
 
 RULES:
@@ -109,7 +138,8 @@ RULES:
 - Total GPUs assigned cannot exceed cluster total
 - Each model's memory usage must fit in its allocated GPU memory
 - Higher priority models should generally get more resources
-- Use efficient precision (FP8 for FFN, BF16 for attention) to minimize memory per model
+- Use efficient precision (FP8 for NVIDIA/AMD, INT8 for TPU for FFN, BF16 for attention) to minimize memory per model. Do not allocate FP8 on Google TPU clusters.
+- Respect the active hardware limits (e.g., AMD MI300X offers 192GB memory per GPU, NVIDIA H100 offers 80GB, Google TPU v5p offers 95GB).
 
 STRATEGY:
 - Iteration 1: Allocate proportionally to param count × priority. Use optimal precision.
@@ -126,9 +156,10 @@ You have 3 steps:
 3. VERIFY: Confirm the recovery plan is sound and describe post-recovery monitoring
 
 PHASE 1 - DIAGNOSE: Look at the loss trajectory around the crash point. Check the precision config for dangerous combinations (FP8 on embedding/output, FP16 on output).
+Note: If running on Google TPU (google_tpu_v5p), check if any layer was using FP8 (which is completely unsupported and triggers immediate crash).
 RESPOND WITH: {"diagnosed_model": "model_id", "root_cause": "description of what caused the crash", "reasoning": "your analysis"}
 
-PHASE 2 - REALLOCATE: Propose a new precision strategy that fixes the crash cause. Key: switch any dangerous precision to a safe alternative (embedding→FP32, output→FP32).
+PHASE 2 - REALLOCATE: Propose a new precision strategy that fixes the crash cause. Key: switch any dangerous or unsupported precision to a safe alternative (embedding→FP32, output→FP32, and TPU FP8→INT8 or BF16).
 RESPOND WITH: {"new_precision_strategy": {"embedding": "FP32", ...}, "reasoning": "what you changed and why"}
 
 PHASE 3 - VERIFY: Explain why the new config is safe and describe your monitoring plan.
@@ -138,6 +169,17 @@ RESPOND WITH: {"reasoning": "detailed explanation of why recovery will be stable
 
 def call_llm(system_prompt: str, observation: dict, conversation_history: list = None, task_id: str = None) -> dict:
     """Call the LLM with the observation and return parsed JSON action."""
+    # Route to local Arm64 inference engine if configured
+    if USE_LOCAL_ARM_ENGINE and local_arm_engine:
+        history_context = ""
+        if conversation_history:
+            history_context = "\nConversation History:\n" + "\n".join(f"{m['role']}: {m['content']}" for m in conversation_history) + "\n"
+        
+        user_msg = f"{history_context}Current environment state:\n{json.dumps(observation, indent=2, default=str)}\n\nProvide your action as JSON."
+        action = local_arm_engine.generate_json(system_prompt, user_msg)
+        if action:
+            return action
+
     messages = [{"role": "system", "content": system_prompt}]
 
     if conversation_history:
@@ -152,14 +194,14 @@ def call_llm(system_prompt: str, observation: dict, conversation_history: list =
     current_api_key = os.getenv("HF_TOKEN")
 
     if task_id in ["fleet_oversight", "fleet_resource"] or "groq.com" in current_base_url:
-        current_model = "llama-3.3-70b-versatile"
+        current_model = os.environ.get("MODEL_NAME", "llama-3.3-70b-versatile")
         current_base_url = "https://api.groq.com/openai/v1"
         current_api_key = os.getenv("GROQ_API_KEY")
 
     if not current_api_key:
         raise ValueError(f"Required API key not found in environment for {current_base_url}")
 
-    local_client = OpenAI(api_key=current_api_key, base_url=current_base_url)
+    local_client = _get_openai_client(current_api_key, current_base_url)
 
     try:
         response = local_client.chat.completions.create(
@@ -206,10 +248,17 @@ def run_fleet_task(task_id: str):
     """Run a complete fleet task episode."""
     system_prompt = FLEET_PROMPTS[task_id]
     conversation_history = []
+    session_headers = {"X-Session-ID": f"inf-{uuid.uuid4().hex}"}
 
     # Reset fleet environment
     try:
-        res = httpx.post(f"{FLEET_URL}/reset", json={"task_id": task_id})
+        res = httpx.post(
+            f"{FLEET_URL}/reset",
+            json={"task_id": task_id},
+            headers=session_headers,
+            timeout=30.0,
+        )
+        res.raise_for_status()
         obs = res.json()["observation"]
     except Exception as e:
         print(f"Error connecting to fleet env: {e}", flush=True)
@@ -250,7 +299,13 @@ def run_fleet_task(task_id: str):
 
         # Send action to fleet environment
         try:
-            step_res = httpx.post(f"{FLEET_URL}/step", json={"action": action})
+            step_res = httpx.post(
+                f"{FLEET_URL}/step",
+                json={"action": action},
+                headers=session_headers,
+                timeout=30.0,
+            )
+            step_res.raise_for_status()
             data = step_res.json()
 
             reward = clamp_reward(data["reward"]["score"])
@@ -258,9 +313,9 @@ def run_fleet_task(task_id: str):
             done = data["done"]
             obs = data.get("observation", None)
 
-            # Log step-by-step metrics to MongoDB Time Series collection
+            # Log step-by-step metrics to AWS DynamoDB (using MODEL_NAME so SRE trace lookup matches runs)
             try:
-                from mongodb_metrics import log_step_metrics
+                from environment.aws_database import log_step_metrics
                 cluster_info = obs.get("cluster", {}) if obs else {}
                 model_info = obs.get("your_model", {}) if obs else {}
                 mem_used = cluster_info.get("memory_used_gb")
@@ -270,11 +325,10 @@ def run_fleet_task(task_id: str):
                 if therm is None:
                     therm = model_info.get("thermal_risk", "UNKNOWN")
                 pwr = cluster_info.get("power_util", cluster_info.get("estimated_power_pct", 0.0))
-                m_id = model_info.get("model_id", MODEL_NAME)
-                
+
                 log_step_metrics(
                     task_id=task_id,
-                    model_id=m_id,
+                    model_id=MODEL_NAME,
                     step=steps,
                     reward=reward,
                     memory_used_gb=mem_used,
@@ -310,39 +364,24 @@ def run_fleet_task(task_id: str):
     print(f"[FLEET END] task={task_id} score={score:.3f} steps={steps} success={success}", flush=True)
     print(f"            rewards=[{rewards_str}]", flush=True)
 
-    # Log run telemetry to MongoDB runs collection
-    mongo_uri = os.getenv("MONGO_URI")
-    if mongo_uri:
-        try:
-            from pymongo import MongoClient
-            from datetime import datetime
-            client_mongo = MongoClient(mongo_uri, serverSelectionTimeoutMS=2000)
-            db_mongo = client_mongo["libratio"]
-            runs_col = db_mongo["runs"]
-            runs_col.insert_one({
-                "task_id": task_id,
-                "model_name": MODEL_NAME,
-                "score": score,
-                "steps": steps,
-                "success": success,
-                "rewards": rewards_list,
-                "timestamp": datetime.now(timezone.utc)
-            })
-            print("[OK] Logged run telemetry to MongoDB Atlas ('runs' collection)")
-        except Exception as e:
-            print(f"[WARN] Could not log telemetry to MongoDB: {e}")
+    # Log run telemetry to AWS DynamoDB
+    try:
+        from environment.aws_database import log_run_telemetry
+        log_run_telemetry(task_id, MODEL_NAME, score, steps, success, rewards_list)
+    except Exception as e:
+        print(f"[WARN] Could not log telemetry to AWS: {e}")
 
     return score, steps
 
 
 def main():
     """Run all fleet tasks or a specific one."""
-    # Initialize MongoDB Time Series metrics collection
+    # Initialize AWS DynamoDB Tables
     try:
-        from mongodb_metrics import create_metrics_timeseries_collection
-        create_metrics_timeseries_collection()
+        from environment.aws_database import create_aws_tables
+        create_aws_tables()
     except Exception as e:
-        print(f"[WARN] Failed to initialize Time Series metrics: {e}")
+        print(f"[WARN] Failed to initialize AWS tables: {e}")
 
     task_id = os.environ.get("TASK_ID")
 

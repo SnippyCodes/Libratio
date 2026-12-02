@@ -64,9 +64,9 @@ def run_change_stream_listener():
                 for change in stream:
                     run_doc = change["fullDocument"]
                     task_id = run_doc.get("task_id")
-                    model_name = run_doc.get("model_name")
-                    score = run_doc.get("score", 0.0)
-                    success = run_doc.get("success", False)
+                    model_name = run_doc.get("model_name") or run_doc.get("model")
+                    score = float(run_doc.get("score", 0.0))
+                    success = run_doc.get("success", score >= 0.60)
                     rewards = run_doc.get("rewards", [])
 
                     print(f"[*] NEW RUN DETECTED: Task={task_id} | Model={model_name} | Score={score:.3f} | Success={success}")
@@ -76,12 +76,11 @@ def run_change_stream_listener():
                         print("    [WARNING] Run did not meet performance threshold. Generating SRE incident report...")
 
                         # Query Time Series collection for this specific run's telemetry steps
-                        metrics_cursor = metrics_col.find(
-                            {
-                                "metadata.task_id": task_id,
-                                "metadata.model_id": model_name,
-                            }
-                        ).sort("timestamp", 1)
+                        model_candidates = [m for m in (model_name, run_doc.get("model_id")) if m]
+                        ts_filter = {"metadata.task_id": task_id}
+                        if model_candidates:
+                            ts_filter["metadata.model_id"] = {"$in": model_candidates}
+                        metrics_cursor = metrics_col.find(ts_filter).sort("timestamp", 1)
 
                         steps_history = list(metrics_cursor)
                         print(f"    Retrieved {len(steps_history)} metrics steps from Time Series collection.")

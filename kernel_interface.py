@@ -5,6 +5,7 @@ Wraps physics grading into a composable, pluggable abstraction with
 batch evaluation and built-in performance instrumentation.
 """
 from __future__ import annotations
+from collections import deque
 import time, statistics
 from typing import Any, Dict, List, Optional
 
@@ -44,23 +45,28 @@ class PrecisionKernel(KernelModule):
         total_mem = cluster.get("total_memory_gb", 640)
         n_models = state.get("num_models", 1)
         strategy = action.get("precision_strategy", {})
+        
+        # Load active hardware profile name
+        hw_profile = cluster.get("hardware_profile", state.get("hardware_profile", "nvidia_h100"))
 
         vals = list(strategy.values())
-        if vals and all(v == "FP8" for v in vals):
-            return {"score": 0.01, "feedback": "IRD: All-FP8 crash", "details": {"ird_violation": True}}
+        if vals and all(v in ("FP8", "INT8") for v in vals):
+            return {"score": 0.01, "feedback": "IRD: All-FP8/INT8 crash", "details": {"ird_violation": True}}
         if vals and all(v == "FP32" for v in vals):
             return {"score": 0.01, "feedback": "IRD: All-FP32 waste", "details": {"ird_violation": True}}
         if not strategy:
             return {"score": 0.01, "feedback": "IRD: Empty strategy", "details": {"ird_violation": True}}
 
-        metrics = compute_training_cost(total_params=params, precision_strategy=strategy, layer_distribution=layer_dist)
+        metrics = compute_training_cost(total_params=params, precision_strategy=strategy, layer_distribution=layer_dist, hardware_profile=hw_profile)
+        if metrics.get("unsupported_precisions"):
+            return {"score": 0.01, "feedback": f"UNSUPPORTED precision on {hw_profile}", "details": {"unsupported": metrics["unsupported_precisions"], "ird_violation": False}}
         n_gpus = max(1, cluster.get("total_gpus", 8) // max(n_models, 1))
-        hw = compute_hardware_safety(total_params=params, precision_strategy=strategy, layer_distribution=layer_dist, num_gpus=n_gpus, gpu_memory_gb=cluster.get("gpu_memory_gb", 80.0))
+        hw = compute_hardware_safety(total_params=params, precision_strategy=strategy, layer_distribution=layer_dist, num_gpus=n_gpus, gpu_memory_gb=cluster.get("gpu_memory_gb", 80.0), hardware_profile=hw_profile)
 
         layer_scores = {}
         for lt in layer_dist:
             p = strategy.get(lt, "FP32")
-            ls, lf = score_precision_layer(lt, p)
+            ls, lf = score_precision_layer(lt, p, hardware_profile=hw_profile)
             layer_scores[lt] = {"precision": p, "score": ls}
 
         avg = sum(v["score"] for v in layer_scores.values()) / max(len(layer_scores), 1)
@@ -75,6 +81,7 @@ class PrecisionKernel(KernelModule):
             "feedback": f"precision={score:.3f} mem={metrics['memory_gb']}GB speed={metrics['speedup_vs_fp32']}x",
             "details": {"layer_scores": layer_scores, "metrics": metrics, "hw_safety": hw, "ird_violation": False},
         }
+
 
 
 class ThermalKernel(KernelModule):
@@ -97,17 +104,26 @@ class ThermalKernel(KernelModule):
         if not strategy:
             return {"score": 0.01, "feedback": "No strategy for thermal eval", "details": {}}
 
+        # Load active hardware profile
+        hw_profile = cluster.get("hardware_profile", state.get("hardware_profile", "nvidia_h100"))
+        from environment.physics_model import HARDWARE_PROFILES
+        profile = HARDWARE_PROFILES.get(hw_profile, HARDWARE_PROFILES["nvidia_h100"])
+        power_draw_map = profile["power_draw_multipliers"]
+        tdp_watts = profile["tdp_watts"]
+        bytes_map = profile["bytes_per_param"]
+        gpu_mem_limit = cluster.get("gpu_memory_gb", profile["gpu_memory_gb"])
+
         wp, tw = 0.0, 0.0
         for lt, frac in layer_dist.items():
             p = strategy.get(lt, "FP32")
-            wp += POWER_DRAW_MULTIPLIER.get(p, 1.0) * frac
+            wp += power_draw_map.get(p, 1.0) * frac
             tw += frac
         avg_pr = wp / max(tw, 0.001)
-        watts = avg_pr * GPU_TDP_WATTS * self.SUSTAINED
+        watts = avg_pr * tdp_watts * self.SUSTAINED
         temp = self.AMBIENT_C + watts * self.THERMAL_R
 
-        mem_bytes = sum(params * layer_dist.get(lt, 0) * BYTES_PER_PARAM.get(strategy.get(lt, "FP32"), 4) for lt in layer_dist)
-        mem_util = (mem_bytes / 1e9) / max(n_gpus, 1) / cluster.get("gpu_memory_gb", 80.0)
+        mem_bytes = sum(params * layer_dist.get(lt, 0) * bytes_map.get(strategy.get(lt, "FP32"), 4) for lt in layer_dist)
+        mem_util = (mem_bytes / 1e9) / max(n_gpus, 1) / gpu_mem_limit
         temp *= 1.0 + mem_util * 0.05
 
         if temp >= self.SHUTDOWN_C:
@@ -125,6 +141,7 @@ class ThermalKernel(KernelModule):
         return {
             "score": _clamp(score),
             "feedback": f"thermal={temp:.1f}C {watts:.0f}W risk={risk}",
+
             "details": {"temp_c": round(temp, 1), "watts": round(watts, 0), "power_ratio": round(avg_pr, 3), "risk": risk, "mem_util": round(mem_util, 3)},
         }
 
@@ -162,7 +179,7 @@ class AgenticKernel:
             self.weights = {k: v / t for k, v in active.items()}
         self._eval_count = 0
         self._total_ns = 0
-        self._latencies = []
+        self._latencies = deque(maxlen=10_000)
 
     def evaluate(self, state: dict, action: dict) -> dict:
         start = time.perf_counter_ns()
@@ -210,4 +227,4 @@ class AgenticKernel:
     def reset_stats(self):
         self._eval_count = 0
         self._total_ns = 0
-        self._latencies = []
+        self._latencies = deque(maxlen=10_000)

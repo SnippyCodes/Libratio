@@ -16,47 +16,17 @@ Fallback chain:
   Atlas Vector Search → basic $match aggregation → local JSON file
 """
 import os
-import json
-import requests
-from pymongo import MongoClient
+import httpx
 from dotenv import load_dotenv
 
-# Vector Search module (Gemini embeddings + Atlas $vectorSearch)
+# AWS Database module (Amazon Aurora pgvector RAG + local fallback)
 try:
-    from mongodb_vector import (
-        embed_query,
-        vector_search_similar_trajectories,
-        format_vector_results_as_context,
-        hybrid_search_similar_trajectories,
-        format_hybrid_results_as_context,
-        _GEMINI_AVAILABLE,
-    )
-    VECTOR_SEARCH_AVAILABLE = True
+    from environment.aws_database import retrieve_historical_context_aws
 except ImportError:
-    VECTOR_SEARCH_AVAILABLE = False
-    _GEMINI_AVAILABLE = False
-    print("[WARN] mongodb_vector module not found. Using basic $match fallback.")
+    def retrieve_historical_context_aws(live_state: dict, top_k: int = 5) -> str:
+        return "No similar historical trajectories found (Import Error)."
 
 load_dotenv()
-
-# ── MongoDB Setup (with local fallback) ──
-MONGO_URI = os.getenv("MONGO_URI")
-USE_LOCAL_FALLBACK = False
-local_data = None
-
-try:
-    import certifi
-    mongo_client = MongoClient(MONGO_URI, tlsCAFile=certifi.where(), serverSelectionTimeoutMS=5000)
-    db = mongo_client["libratio"]
-    trajectories_col = db["trajectories"]
-    # Quick connectivity check
-    mongo_client.admin.command("ping")
-    print("[OK] Connected to MongoDB Atlas")
-except Exception as e:
-    print(f"[WARN] MongoDB unreachable ({type(e).__name__}). Using local JSON fallback.")
-    USE_LOCAL_FALLBACK = True
-    with open("synthetic_trajectories.json", "r") as f:
-        local_data = json.load(f)
 
 # ── LLM Setup ──
 HF_TOKEN = os.getenv("HF_TOKEN")
@@ -65,143 +35,46 @@ GROQ_API_BASE = os.getenv("API_BASE_URL", "https://api.groq.com/openai/v1")
 MODEL_NAME = os.getenv("MODEL_NAME", "llama-3.1-8b-instant")
 HF_MODEL_URL = os.getenv("HF_MODEL_URL", "https://router.huggingface.co/v1/chat/completions")
 HF_MODEL_NAME = os.getenv("HF_MODEL_NAME", "SnippyCodes/libratio-fleet-llama3-grpo:featherless-ai")
+
+# Local Arm64 Inference Engine Configuration
+USE_LOCAL_ARM_ENGINE = os.getenv("USE_LOCAL_ARM_ENGINE", "False") == "True"
+local_arm_engine = None
+if USE_LOCAL_ARM_ENGINE:
+    try:
+        from environment.local_arm_engine import LocalArmInferenceEngine
+        local_arm_engine = LocalArmInferenceEngine()
+    except Exception as e:
+        print(f"[WARN] Failed to initialize LocalArmInferenceEngine in predictive_agent: {e}")
 def retrieve_historical_context(live_state: dict) -> str:
     """
-    RAG Retrieval Step: Find semantically similar historical trajectories.
-
-    Retrieval hierarchy:
-    1. MongoDB Atlas Vector Search ($vectorSearch) — semantic similarity via Gemini embeddings
-       "Find past situations that FEEL like this one" — best results
-    2. MongoDB basic aggregation ($match) — exact field matching fallback
-       "Find past situations with exactly these field values"
-    3. Local JSON file — offline fallback when MongoDB is unreachable
-
-    Args:
-        live_state: Dict with current cluster state (model_name, memory_used_gb,
-                    cluster_capacity_gb, thermal_risk, power_util, etc.)
-    Returns:
-        Formatted string of historical context for the LLM prompt.
+    RAG Retrieval Step: Find semantically similar historical trajectories
+    using the AWS Database Adapter.
     """
-    thermal_risk = live_state.get("thermal_risk", "HIGH")
-    memory_used = live_state.get("memory_used_gb", 0)
-    memory_gb_threshold = memory_used * 0.8
-
-    print(f"[*] RAG SEARCH: Finding semantically similar past crashes...")
-    print(f"    Query: {live_state.get('model_name', '?')} | "
-          f"{memory_used}GB VRAM | thermal={thermal_risk}")
-
-    # ── Path 1: Atlas Hybrid Search (Vector + Full-Text Search with RRF) (best) ──
-    if VECTOR_SEARCH_AVAILABLE and not USE_LOCAL_FALLBACK:
-        try:
-            model_name = live_state.get("model_name", "")
-            text_query = f"{model_name} {thermal_risk} thermal crash"
-            results = hybrid_search_similar_trajectories(
-                collection=trajectories_col,
-                query_text=text_query,
-                live_state=live_state,
-                top_k=5,
-            )
-            if results:
-                return format_hybrid_results_as_context(results)
-            else:
-                print("    [WARN] Hybrid search returned no results. Falling back to vector search.")
-                results = vector_search_similar_trajectories(
-                    collection=trajectories_col,
-                    live_state=live_state,
-                    top_k=5,
-                )
-                if results:
-                    return format_vector_results_as_context(results)
-        except Exception as e:
-            print(f"    [WARN] Hybrid search error ({type(e).__name__}): {e}")
-            print("    Falling back to basic $match query...")
-
-    # ── Path 2: Basic MongoDB $match (fallback) ──
-    if not USE_LOCAL_FALLBACK:
-        try:
-            print("    (Source: MongoDB Atlas — basic $match aggregation)")
-            pipeline = [
-                {
-                    "$match": {
-                        "$or": [
-                            {"thermal_risk": thermal_risk},
-                            {"memory_used_gb": {"$gt": memory_gb_threshold}},
-                            {"outcome": {"$ne": "SUCCESS"}}
-                        ]
-                    }
-                },
-                {"$sort": {"memory_used_gb": -1}},
-                {"$limit": 5},
-                {"$project": {"embedding": 0, "_id": 0}},
-            ]
-            results = list(trajectories_col.aggregate(pipeline))
-            if results:
-                context_lines = ["HISTORICAL CRASH DATA FROM DATABASE ($match fallback):"]
-                for t in results:
-                    line = (
-                        f"- Model: {t.get('model_name', t.get('model_id', '?'))} "
-                        f"({t.get('total_params_b', '?')}B params) | "
-                        f"Outcome: {t['outcome']} | "
-                        f"Strategy: {t['precision_strategy']} | "
-                        f"VRAM: {t['memory_used_gb']}GB | "
-                        f"Thermal: {t['thermal_risk']} | "
-                        f"Power: {t.get('estimated_power_pct', '?')}%"
-                    )
-                    if t.get("failure_reason"):
-                        line += f" | Cause: {t['failure_reason']}"
-                    context_lines.append(line)
-                return "\n".join(context_lines)
-        except Exception as e:
-            print(f"    [WARN] $match query failed ({type(e).__name__}): {e}")
-
-    # ── Path 3: Local JSON fallback ──
-    print("    (Source: local synthetic_trajectories.json — offline fallback)")
-    results = []
-    for episode in (local_data or []):
-        for t in episode.get("trajectories", []):
-            if (t.get("thermal_risk") == thermal_risk or
-                t.get("memory_used_gb", 0) > memory_gb_threshold or
-                    t.get("outcome") != "SUCCESS"):
-                results.append(t)
-                if len(results) >= 5:
-                    break
-        if len(results) >= 5:
-            break
-
-    if not results:
-        return "No similar historical trajectories found in database."
-
-    context_lines = ["HISTORICAL CRASH DATA (local JSON fallback):"]
-    for t in results:
-        line = (
-            f"- Model: {t.get('model_name', t.get('model_id', '?'))} "
-            f"({t.get('total_params_b', '?')}B params) | "
-            f"Outcome: {t.get('outcome', 'UNKNOWN')} | "
-            f"Strategy: {t.get('precision_strategy', {})} | "
-            f"VRAM: {t.get('memory_used_gb', '?')}GB | "
-            f"Thermal: {t.get('thermal_risk', '?')} | "
-            f"Power: {t.get('estimated_power_pct', '?')}%"
-        )
-        if t.get("failure_reason"):
-            line += f" | Cause: {t['failure_reason']}"
-        context_lines.append(line)
-    return "\n".join(context_lines)
+    return retrieve_historical_context_aws(live_state, top_k=5)
 
 def call_llm(prompt):
     """
-    Call the custom HuggingFace model first. 
-    If HF API is blocked or model is loading, fallback to Groq.
+    Call the local inference engine if configured. Otherwise fall back to the
+    custom HuggingFace model first, then to Groq.
     """
     system_prompt = "You are the Libratio Fleet Commander, an expert MLOps SRE agent. You prevent GPU cluster crashes by analyzing historical failure data and recommending optimal mixed-precision strategies. Always output valid JSON."
     
+    if USE_LOCAL_ARM_ENGINE and local_arm_engine:
+        print("    [Routing inference to Local Arm64 GGUF Engine]")
+        raw_output = local_arm_engine.generate(system_prompt, prompt)
+        if raw_output:
+            return raw_output
+
     # Attempt 1: Hugging Face Custom Fine-Tuned Model
     print(f"    [Routing inference to custom model: {HF_MODEL_NAME}]")
     try:
         hf_headers = {
-            "Authorization": f"Bearer {HF_TOKEN}",
             "Content-Type": "application/json",
         }
+        if HF_TOKEN:
+            hf_headers["Authorization"] = f"Bearer {HF_TOKEN}"
         hf_payload = {
+
             "model": HF_MODEL_NAME,
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -210,7 +83,7 @@ def call_llm(prompt):
             "temperature": 0.3,
             "max_tokens": 800
         }
-        hf_res = requests.post(HF_MODEL_URL, headers=hf_headers, json=hf_payload, timeout=30)
+        hf_res = httpx.post(HF_MODEL_URL, headers=hf_headers, json=hf_payload, timeout=30.0)
         hf_res.raise_for_status()
         result = hf_res.json()
         if "choices" in result and len(result["choices"]) > 0:
@@ -234,11 +107,11 @@ def call_llm(prompt):
         "max_tokens": 800,
     }
 
-    response = requests.post(
+    response = httpx.post(
         f"{GROQ_API_BASE}/chat/completions",
         headers=groq_headers,
         json=groq_payload,
-        timeout=30,
+        timeout=30.0,
     )
     response.raise_for_status()
     return response.json()["choices"][0]["message"]["content"]
@@ -247,16 +120,22 @@ def call_llm(prompt):
 def predict_and_recover(live_state):
     """
     The Predictive MLOps Agent.
-    1. Retrieves semantically similar historical crashes from MongoDB Atlas
-       using Vector Search (Gemini embeddings → $vectorSearch)
+    1. Retrieves semantically similar historical crashes from Amazon Aurora PostgreSQL
+       (using pgvector similarity query) or Local JSON Fallback.
     2. Sends the retrieved context + live state to LLM for reasoning
     3. Outputs a preventive precision strategy
     """
+    try:
+        from environment.aws_database import PSYCOPG2_AVAILABLE, AURORA_PG_HOST
+        has_aurora = bool(PSYCOPG2_AVAILABLE and AURORA_PG_HOST)
+    except ImportError:
+        has_aurora = False
+
     retrieval_mode = (
-        "Atlas Vector Search (Gemini embeddings)" if (VECTOR_SEARCH_AVAILABLE and _GEMINI_AVAILABLE and not USE_LOCAL_FALLBACK)
-        else "MongoDB $match" if not USE_LOCAL_FALLBACK
-        else "Local JSON Fallback"
+        "Amazon Aurora PostgreSQL (pgvector Search)" if has_aurora
+        else "Local JSON Fallback (pgvector simulation)"
     )
+
 
     print("\n" + "=" * 60)
     print("  LIBRATIO PREDICTIVE MLOPS AGENT")
@@ -271,6 +150,10 @@ def predict_and_recover(live_state):
     print(historical_context)
 
     # ── Step 2: Build prompt with live state + history ──
+    hardware_profile = live_state.get('hardware_profile', 'nvidia_h100')
+    vendor = live_state.get('vendor', 'NVIDIA')
+    available_precisions = live_state.get('available_precisions', ['FP32', 'BF16', 'FP16', 'FP8'])
+
     prompt = f"""
 CURRENT LIVE CLUSTER STATE (DANGER):
 - Model: {live_state['model_name']}
@@ -280,6 +163,8 @@ CURRENT LIVE CLUSTER STATE (DANGER):
 - Memory Utilization: {round(100 * live_state['memory_used_gb'] / live_state['cluster_capacity_gb'], 1)}%
 - Thermal Risk: {live_state['thermal_risk']}
 - Power Utilization: {live_state['power_util']}%
+- Hardware Profile: {hardware_profile} ({vendor})
+- Available Precisions on Hardware: {available_precisions}
 
 {historical_context}
 
@@ -287,14 +172,14 @@ Based on the historical crash data above, what precision strategy should we appl
 
 Rules:
 - Available layers: embedding, attention, ffn, layernorm, output
-- Available precisions: FP32, BF16, FP16, FP8
-- Embedding and output layers should NEVER use FP8 (causes numerical instability)
-- FFN layers are the safest target for FP8 optimization
-- The goal is to REDUCE memory and thermal pressure while maintaining training stability
+- Available precisions: MUST be chosen from the "Available Precisions on Hardware" list: {available_precisions}. Selecting an unsupported precision format will trigger a critical failure.
+- Embedding and output layers should NEVER use FP8 or INT8 (causes numerical instability).
+- FFN layers are the safest target for memory optimization (use FP8 if supported; if Google TPU is active, use INT8 instead of FP8 since FP8 is unsupported).
+- The goal is to REDUCE memory and thermal pressure while maintaining training stability.
 
 Respond with a JSON object containing:
-1. "precision_strategy": the recommended precision per layer
-2. "reasoning": a short explanation citing the historical data
+1. "precision_strategy": the recommended precision per layer (must conform to the available precisions on this hardware)
+2. "reasoning": a short explanation citing the historical data and hardware constraints
 3. "expected_outcome": what you predict will happen after this change
 """
 

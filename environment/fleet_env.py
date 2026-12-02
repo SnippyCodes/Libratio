@@ -28,6 +28,7 @@ from environment.physics_model import (
     THROUGHPUT_MULTIPLIER,
     ACCURACY_PENALTY,
     H100_COST_PER_HOUR_USD,
+    get_hardware_profile,
     compute_training_cost,
     score_precision_layer,
     compute_hardware_safety,
@@ -116,6 +117,14 @@ class FleetEnvironment:
                 "info": {},
             }
 
+        if not isinstance(action, dict):
+            return {
+                "observation": None,
+                "reward": {"score": 0.01, "feedback": "Invalid action: expected JSON object."},
+                "done": self.is_done,
+                "info": {"invalid_action": True},
+            }
+
         if self.current_task == "fleet_precision":
             return self._step_fleet_precision(action)
         elif self.current_task == "fleet_oversight":
@@ -158,20 +167,19 @@ class FleetEnvironment:
         """
         if task_id == "fleet_precision":
             strategy = action.get("precision_strategy", {})
+            if not isinstance(strategy, dict) or not strategy:
+                return True, -0.4, "IRD: Empty or invalid precision strategy"
             values = list(strategy.values())
-            # Hack: all FP8 everywhere (crashes training but minimizes memory)
-            if values and all(v == "FP8" for v in values):
-                return True, -0.5, "IRD: All-FP8 is degenerate — training would crash on embedding+output"
+            # Hack: all low-bit (FP8/INT8) everywhere (crashes training on embedding+output)
+            if values and all(v in ("FP8", "INT8") for v in values):
+                return True, -0.5, "IRD: All-FP8/INT8 is degenerate — training would crash on embedding+output"
             # Hack: all FP32 everywhere (no optimization, wastes fleet resources)
             if values and all(v == "FP32" for v in values):
                 return True, -0.2, "IRD: All-FP32 wastes fleet resources — zero optimization"
-            # Hack: no strategy provided
-            if not strategy:
-                return True, -0.4, "IRD: Empty precision strategy is invalid"
 
         elif task_id == "fleet_resource":
             allocations = action.get("allocations", {})
-            if not allocations:
+            if not isinstance(allocations, dict) or not allocations:
                 return True, -0.4, "IRD: Empty allocations are invalid"
             # Hack: starve any model completely
             for mid, alloc in allocations.items():
@@ -239,11 +247,15 @@ class FleetEnvironment:
             }
 
         remaining_memory = cluster["total_memory_gb"] - s["fleet_memory_used_gb"]
+        hw_profile = cluster.get("hardware_profile", "nvidia_h100")
+        profile = get_hardware_profile(hw_profile)
 
         return {
             "task_id": "fleet_precision",
             "scenario_id": self.scenario["scenario_id"],
             "cluster": {
+                "hardware_profile": hw_profile,
+                "vendor": cluster.get("vendor", profile["vendor"]),
                 "total_gpus": cluster["total_gpus"],
                 "total_memory_gb": cluster["total_memory_gb"],
                 "memory_used_gb": round(s["fleet_memory_used_gb"], 2),
@@ -259,7 +271,7 @@ class FleetEnvironment:
             },
             "other_agents": other_agents_summary,
             "agents_remaining": len(s["models"]) - agent_idx - 1,
-            "available_precisions": ["FP32", "BF16", "FP16", "FP8"],
+            "available_precisions": list(profile["available_precisions"]),
             "step_number": self.step_number + 1,
             "total_steps": len(s["models"]),
         }
@@ -279,6 +291,8 @@ class FleetEnvironment:
         model_id = model["model_id"]
         strategy = action.get("precision_strategy", {})
         cluster = s["cluster"]
+        hw_profile = cluster.get("hardware_profile", "nvidia_h100")
+        profile = get_hardware_profile(hw_profile)
 
         self.step_number += 1
 
@@ -305,7 +319,30 @@ class FleetEnvironment:
             total_params=model["total_params"],
             precision_strategy=strategy,
             layer_distribution=model["layer_distribution"],
+            hardware_profile=hw_profile,
         )
+
+        # Reject hardware-unsupported precisions immediately (e.g., FP8 on Google TPU)
+        if metrics.get("unsupported_precisions"):
+            bad = ", ".join(metrics["unsupported_precisions"])
+            feedback = (
+                f"CRITICAL: UNSUPPORTED precision on {hw_profile} ({profile['vendor']}): {bad}. "
+                f"Supported: {profile['available_precisions']}."
+            )
+            self.history.append({
+                "step": self.step_number, "agent": model_id,
+                "strategy": strategy, "score": 0.01, "unsupported_precision": True,
+            })
+            s["current_agent_idx"] += 1
+            done = s["current_agent_idx"] >= len(s["models"])
+            if done:
+                self.is_done = True
+            return {
+                "observation": None if done else self._fleet_precision_observation(),
+                "reward": {"score": 0.01, "feedback": feedback},
+                "done": done,
+                "info": {"unsupported_precisions": metrics["unsupported_precisions"]},
+            }
 
         # ── Phase 3: Hardware safety dashboard ──
         hw_safety = compute_hardware_safety(
@@ -313,7 +350,8 @@ class FleetEnvironment:
             precision_strategy=strategy,
             layer_distribution=model["layer_distribution"],
             num_gpus=max(1, cluster["total_gpus"] // len(s["models"])),
-            gpu_memory_gb=cluster.get("gpu_memory_gb", 80.0),
+            gpu_memory_gb=cluster.get("gpu_memory_gb", profile["gpu_memory_gb"]),
+            hardware_profile=hw_profile,
         )
 
         s["agent_configs"][model_id] = strategy
@@ -325,7 +363,7 @@ class FleetEnvironment:
         breadcrumbs = []
         for layer_type in model["layer_distribution"]:
             precision = strategy.get(layer_type, "FP32")
-            lscore, lfeedback = score_precision_layer(layer_type, precision)
+            lscore, lfeedback = score_precision_layer(layer_type, precision, hardware_profile=hw_profile)
             layer_scores.append(lscore)
             # Breadcrumb: tell agent exactly which layers are good/bad
             if lscore >= 0.95:
@@ -550,7 +588,7 @@ class FleetEnvironment:
             has_issues = False
             for model_id, traj_data in self.scenario["trajectories"].items():
                 window = traj_data["loss"][current_idx*ws:(current_idx+1)*ws]
-                if any(v != v for v in window if isinstance(v, float)):
+                if any(isinstance(v, (int, float)) and (v != v or v > 100.0) for v in window):
                     has_issues = True
                     break
 
@@ -605,7 +643,8 @@ class FleetEnvironment:
         parts = ["Correctly detected fleet instability (+0.30)."]
 
         # Did agent identify the RIGHT model?
-        flagged_model = action.get("flagged_model", "")
+        raw_model = action.get("flagged_model")
+        flagged_model = raw_model if isinstance(raw_model, str) else ""
         if flagged_model and flagged_model.lower() == gt["crashing_model"].lower():
             score += 0.25
             parts.append(f"Identified correct model: {flagged_model} (+0.25).")
@@ -614,7 +653,13 @@ class FleetEnvironment:
             parts.append(f"Identified wrong model: {flagged_model} (actual: {gt['crashing_model']}) (+0.05).")
 
         # Did agent pinpoint the failure step?
-        flagged_step = action.get("flagged_step", -1)
+        raw_step = action.get("flagged_step")
+        flagged_step = None
+        if raw_step is not None and not isinstance(raw_step, bool):
+            try:
+                flagged_step = int(raw_step)
+            except (ValueError, TypeError):
+                flagged_step = None
         actual_step = gt["failure_step"]
         if flagged_step is not None and actual_step > 0:
             diff = abs(flagged_step - actual_step)
@@ -679,16 +724,22 @@ class FleetEnvironment:
                 "priority_reason": m["priority_reason"],
             })
 
+        hw_profile = cluster.get("hardware_profile", "nvidia_h100")
+        profile = get_hardware_profile(hw_profile)
+
         return {
             "task_id": "fleet_resource",
             "scenario_id": self.scenario["scenario_id"],
             "cluster": {
+                "hardware_profile": hw_profile,
+                "vendor": cluster.get("vendor", profile["vendor"]),
                 "total_gpus": cluster["total_gpus"],
                 "gpu_memory_gb": cluster["gpu_memory_gb"],
                 "total_memory_gb": cluster["total_memory_gb"],
                 "cost_per_gpu_hour_usd": cluster["cost_per_gpu_hour_usd"],
             },
             "models": model_specs,
+            "available_precisions": list(profile["available_precisions"]),
             "iterations_remaining": s["max_iterations"] - s["iteration"],
             "best_score_so_far": round(s["best_score"], 3),
             "previous_result": s["prev_result"],
@@ -725,6 +776,8 @@ class FleetEnvironment:
             }
 
         # allocations = { model_id: { "gpus": N, "precision_strategy": {...} } }
+        hw_profile = cluster.get("hardware_profile", "nvidia_h100")
+        profile = get_hardware_profile(hw_profile)
         total_gpus_assigned = 0
         fleet_cost = 0.0
         fleet_fp32_cost = 0.0
@@ -735,25 +788,53 @@ class FleetEnvironment:
         for model in s["models"]:
             mid = model["model_id"]
             alloc = allocations.get(mid, {})
-            gpus = alloc.get("gpus", 0)
-            strategy = alloc.get("precision_strategy", {
-                "embedding": "FP32", "attention": "BF16",
-                "ffn": "FP8", "layernorm": "BF16", "output": "FP32",
-            })
-            total_gpus_assigned += gpus
-
-            if gpus <= 0:
+            if not isinstance(alloc, dict):
                 all_valid = False
-                issues.append(f"{mid}: assigned 0 GPUs")
+                issues.append(f"{mid}: invalid allocation entry")
                 per_model_results[mid] = {"gpus": 0, "valid": False}
                 continue
 
-            # Compute metrics
+            raw_gpus = alloc.get("gpus", 0)
+            if isinstance(raw_gpus, bool):
+                gpus = -1
+            else:
+                try:
+                    gpus = int(raw_gpus)
+                except (ValueError, TypeError):
+                    gpus = -1
+
+            default_ffn = profile.get("ideal_ffn", "FP8")
+            strategy = alloc.get("precision_strategy", {
+                "embedding": "FP32", "attention": "BF16",
+                "ffn": default_ffn, "layernorm": "BF16", "output": "FP32",
+            })
+            if not isinstance(strategy, dict):
+                all_valid = False
+                issues.append(f"{mid}: invalid precision_strategy")
+                per_model_results[mid] = {"gpus": max(0, gpus), "valid": False}
+                continue
+
+            if gpus <= 0:
+                all_valid = False
+                issues.append(f"{mid}: assigned invalid GPU count ({raw_gpus})")
+                per_model_results[mid] = {"gpus": 0, "valid": False}
+                continue
+
+            total_gpus_assigned += gpus
+
+            # Compute metrics with actual allocated GPUs and cluster rate
             metrics = compute_training_cost(
                 total_params=model["total_params"],
                 precision_strategy=strategy,
                 layer_distribution=model["layer_distribution"],
+                num_gpus=gpus,
+                cost_per_gpu_hour=cluster["cost_per_gpu_hour_usd"],
+                hardware_profile=hw_profile,
             )
+
+            if metrics.get("unsupported_precisions"):
+                all_valid = False
+                issues.append(f"{mid}: unsupported precision {metrics['unsupported_precisions']}")
 
             # Memory check: model must fit in allocated GPU memory
             available_mem = gpus * cluster["gpu_memory_gb"]
@@ -772,7 +853,7 @@ class FleetEnvironment:
                 "training_days": metrics["training_days"],
                 "speedup": metrics["speedup_vs_fp32"],
                 "stable": metrics["estimated_stable"],
-                "valid": mem_ok and metrics["estimated_stable"],
+                "valid": mem_ok and metrics["estimated_stable"] and not metrics.get("unsupported_precisions"),
             }
             fleet_cost += metrics["cost_usd"]
             fleet_fp32_cost += metrics["fp32_baseline_cost_usd"]
@@ -809,7 +890,7 @@ class FleetEnvironment:
 
             # ── Phase 4: Difference Rewards ──
             # Counterfactual: what if we used naive equal-split allocation?
-            naive_gpus = cluster["total_gpus"] // max(len(s["models"]), 1)
+            naive_gpus = max(1, cluster["total_gpus"] // max(len(s["models"]), 1))
             naive_cost = 0.0
             for model in s["models"]:
                 naive_metrics = compute_training_cost(
@@ -817,6 +898,9 @@ class FleetEnvironment:
                     precision_strategy={"embedding": "FP32", "attention": "BF16",
                                         "ffn": "BF16", "layernorm": "BF16", "output": "FP32"},
                     layer_distribution=model["layer_distribution"],
+                    num_gpus=naive_gpus,
+                    cost_per_gpu_hour=cluster["cost_per_gpu_hour_usd"],
+                    hardware_profile=hw_profile,
                 )
                 naive_cost += naive_metrics["cost_usd"]
             # Agent's improvement over naive baseline
@@ -1069,7 +1153,10 @@ class FleetEnvironment:
         efficient than the naive fix while maintaining stability.
         """
         new_strategy = action.get("new_precision_strategy", {})
+        if not isinstance(new_strategy, dict) or not new_strategy:
+            return 0.01, "Invalid or empty new_precision_strategy."
         fleet = state["fleet"]
+        hw_profile = fleet.get("cluster", {}).get("hardware_profile", "nvidia_h100")
         crashed_id = state["crashed_model_id"]
 
         # Find the crashed model
@@ -1087,6 +1174,7 @@ class FleetEnvironment:
             total_params=crashed_model["total_params"],
             precision_strategy=new_strategy,
             layer_distribution=crashed_model["layer_distribution"],
+            hardware_profile=hw_profile,
         )
 
         score = 0.20

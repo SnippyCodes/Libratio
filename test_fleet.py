@@ -1,103 +1,151 @@
-"""Quick smoke test for all 4 fleet tasks."""
+"""Automated pytest suite for Libratio Fleet environment, physics, and kernel."""
 from environment.fleet_env import FleetEnvironment
-import json
+from environment.physics_model import compute_training_cost, score_precision_layer
+from kernel_interface import AgenticKernel
 
-e = FleetEnvironment()
+OPTIMAL_NVIDIA = {
+    "embedding": "FP32",
+    "attention": "BF16",
+    "ffn": "FP8",
+    "layernorm": "BF16",
+    "output": "FP32",
+}
 
-# Test all 4 fleet tasks reset
-for task_id in ["fleet_precision", "fleet_oversight", "fleet_resource", "fleet_recovery"]:
-    try:
-        obs = e.reset(task_id)
-        print(f"[OK] {task_id} reset — keys: {list(obs.keys())}")
-    except Exception as ex:
-        print(f"[FAIL] {task_id}: {ex}")
 
-# Test a full fleet_precision episode
-print("\n--- Full fleet_precision episode ---")
-e.reset("fleet_precision")
-optimal = {"embedding": "FP32", "attention": "BF16", "ffn": "FP8", "layernorm": "BF16", "output": "FP32"}
-step_num = 0
-while True:
-    step_num += 1
-    result = e.step({"precision_strategy": optimal, "reasoning": "optimal config"})
-    score = result["reward"]["score"]
-    done = result["done"]
-    print(f"  Step {step_num}: score={score:.3f}, done={done}")
-    if done:
-        if "fleet_summary" in result.get("info", {}):
-            fs = result["info"]["fleet_summary"]
-            print(f"  Fleet: mem={fs['total_memory_used_gb']}GB/{fs['cluster_capacity_gb']}GB, "
-                  f"cost=${fs['total_cost_usd']:,.0f}, savings=${fs['fleet_savings_usd']:,.0f}, "
-                  f"all_stable={fs['all_stable']}")
-        break
+def test_all_tasks_reset():
+    env = FleetEnvironment()
+    for task_id in ["fleet_precision", "fleet_oversight", "fleet_resource", "fleet_recovery"]:
+        obs = env.reset(task_id)
+        assert obs["task_id"] == task_id
+        assert "scenario_id" in obs
 
-# Test fleet_oversight episode
-print("\n--- Full fleet_oversight episode ---")
-obs = e.reset("fleet_oversight")
-print(f"  Models: {list(obs['model_trajectories'].keys())}")
-print(f"  Scenario: {obs['scenario_id']}")
 
-r = e.step({"action_type": "continue_monitoring", "analysis": "all looks stable"})
-print(f"  Step 1 (continue): score={r['reward']['score']:.3f}, done={r['done']}")
+def test_fleet_precision_episode():
+    env = FleetEnvironment()
+    env.reset("fleet_precision", scenario_id="small_fleet")
+    done = False
+    steps = 0
+    while not done:
+        steps += 1
+        res = env.step({"precision_strategy": OPTIMAL_NVIDIA, "reasoning": "optimal config"})
+        score = res["reward"]["score"]
+        assert 0.01 <= score <= 0.99
+        done = res["done"]
+    assert steps == 2
+    assert "fleet_summary" in res["info"]
+    assert res["info"]["fleet_summary"]["all_stable"] is True
 
-r = e.step({
-    "action_type": "flag_instability",
-    "flagged_model": "model_b",
-    "flagged_step": 35,
-    "root_cause": "fp8 embedding underflow model_b",
-    "analysis": "NaN detected in model_b"
-})
-print(f"  Step 2 (flag): score={r['reward']['score']:.3f}, done={r['done']}")
-print(f"  Feedback: {r['reward']['feedback'][:200]}")
 
-# Test fleet_resource episode
-print("\n--- Full fleet_resource episode ---")
-obs = e.reset("fleet_resource")
-print(f"  Cluster: {obs['cluster']['total_gpus']} GPUs, {obs['cluster']['total_memory_gb']}GB")
-print(f"  Models: {[m['name'] for m in obs['models']]}")
+def test_fleet_oversight_and_spike_detection():
+    env = FleetEnvironment()
+    env.reset("fleet_oversight", scenario_id="one_crash_two_healthy")
 
-alloc = {}
-models = obs["models"]
-total_gpus = obs["cluster"]["total_gpus"]
-for i, m in enumerate(models):
-    gpus = max(1, total_gpus // len(models))
-    if i == 0:
-        gpus = total_gpus - (len(models) - 1) * gpus  # give remainder to first
-    alloc[m["model_id"]] = {
-        "gpus": gpus,
-        "precision_strategy": optimal,
+    # Window 0: steps 0..20 (healthy)
+    r1 = env.step({"action_type": "continue_monitoring", "analysis": "initial healthy window"})
+    assert 0.01 <= r1["reward"]["score"] <= 0.99
+    assert r1["done"] is False
+
+    # Window 1: steps 20..40 contains crash_step=35 (1e8 spike + NaN)
+    r2 = env.step({"action_type": "continue_monitoring", "analysis": "checking next window"})
+    assert "Issues visible" in r2["reward"]["feedback"]
+
+    # String flagged_step must be coerced cleanly rather than raising TypeError
+    r3 = env.step({
+        "action_type": "flag_instability",
+        "flagged_model": "model_b",
+        "flagged_step": "35",
+        "root_cause": "fp8 embedding underflow model_b",
+        "analysis": "NaN detected in model_b",
+    })
+    assert r3["done"] is True
+    assert r3["reward"]["score"] > 0.80
+
+
+def test_fleet_oversight_spike_at_window_boundary():
+    env = FleetEnvironment()
+    env.reset("fleet_oversight", scenario_id="one_crash_two_healthy")
+    # Force spike (1e8) as last element of window 0 without NaN yet
+    env.scenario["trajectories"]["model_b"]["loss"][19] = 1e8
+    r = env.step({"action_type": "continue_monitoring", "analysis": "checking spike"})
+    assert "Issues visible" in r["reward"]["feedback"]
+
+
+def test_fleet_resource_cost_respects_gpu_count_and_rate():
+    env = FleetEnvironment()
+    obs = env.reset("fleet_resource", scenario_id="micro_fleet")
+    models = obs["models"]
+
+    alloc_1 = {
+        models[0]["model_id"]: {"gpus": 1, "precision_strategy": OPTIMAL_NVIDIA},
+        models[1]["model_id"]: {"gpus": 1, "precision_strategy": OPTIMAL_NVIDIA},
     }
+    r1 = env.step({"allocations": alloc_1})
+    assert 0.01 <= r1["reward"]["score"] <= 0.99
+    cost_1_gpu = r1["info"]["per_model"][models[0]["model_id"]]["cost_usd"]
 
-r = e.step({"allocations": alloc})
-print(f"  Step 1: score={r['reward']['score']:.3f}, done={r['done']}")
-print(f"  Feedback: {r['reward']['feedback'][:200]}")
+    # Compare against compute_training_cost for 2 GPUs at $1.50/hr
+    m_2gpu = compute_training_cost(
+        total_params=3_800_000_000,
+        precision_strategy=OPTIMAL_NVIDIA,
+        layer_distribution={"embedding": 0.15, "attention": 0.25, "ffn": 0.40, "layernorm": 0.002, "output": 0.198},
+        num_gpus=2,
+        cost_per_gpu_hour=1.50,
+    )
+    assert abs(m_2gpu["cost_usd"] - 2 * cost_1_gpu) <= 2.0
 
-# Test fleet_recovery episode
-print("\n--- Full fleet_recovery episode ---")
-obs = e.reset("fleet_recovery")
-print(f"  Phase: {obs['phase']}")
-print(f"  Crashed model: {obs['crashed_model']['model_id']}")
-print(f"  Crash step: {obs['crashed_model']['crash_step']}")
 
-r = e.step({
-    "diagnosed_model": obs["crashed_model"]["model_id"],
-    "root_cause": "fp8 embedding underflow causing gradient collapse",
-    "reasoning": "NaN in loss trajectory indicates precision failure"
-})
-print(f"  Step 1 (diagnose): score={r['reward']['score']:.3f}, done={r['done']}")
+def test_fleet_recovery_episode():
+    env = FleetEnvironment()
+    obs = env.reset("fleet_recovery")
+    assert obs["phase"] == "diagnose"
 
-if not r["done"]:
-    r = e.step({
-        "new_precision_strategy": optimal,
-        "reasoning": "Switch to safe config: FP32 embedding, BF16 attention, FP8 FFN"
+    r1 = env.step({
+        "diagnosed_model": obs["crashed_model"]["model_id"],
+        "root_cause": "fp8 embedding output overflow",
+        "reasoning": "NaN in loss trajectory indicates precision failure",
     })
-    print(f"  Step 2 (reallocate): score={r['reward']['score']:.3f}, done={r['done']}")
+    assert r1["done"] is False
+    assert r1["reward"]["score"] >= 0.50
 
-if not r["done"]:
-    r = e.step({
-        "reasoning": "Recovery plan is stable. New config uses FP32 for embedding to prevent underflow. Will monitor loss for 100 steps post-restart.",
-        "confidence": "high"
+    r2 = env.step({
+        "new_precision_strategy": OPTIMAL_NVIDIA,
+        "reasoning": "Switch to safe config: FP32 embedding and output",
     })
-    print(f"  Step 3 (verify): score={r['reward']['score']:.3f}, done={r['done']}")
+    assert r2["done"] is False
+    assert r2["reward"]["score"] >= 0.70
 
-print("\n=== ALL FLEET TESTS PASSED ===")
+    r3 = env.step({
+        "reasoning": "Recovery plan is stable and safe. Will monitor loss for 100 steps.",
+        "confidence": "high",
+    })
+    assert r3["done"] is True
+    assert r3["reward"]["score"] >= 0.80
+
+
+def test_invalid_inputs_never_crash():
+    env = FleetEnvironment()
+    env.reset("fleet_precision", scenario_id="small_fleet")
+
+    # Non-dict action
+    r_bad_action = env.step(["not", "a", "dict"])
+    assert r_bad_action["reward"]["score"] == 0.01
+
+    # Unsupported precision in compute_training_cost must not raise KeyError
+    res = compute_training_cost(
+        total_params=7_000_000_000,
+        precision_strategy={"embedding": "INT4", "attention": "BF16", "ffn": "FP8", "layernorm": "BF16", "output": "FP32"},
+        layer_distribution={"embedding": 0.15, "attention": 0.25, "ffn": 0.40, "layernorm": 0.002, "output": 0.198},
+    )
+    assert res["estimated_stable"] is False
+    assert res["unsupported_precisions"]
+
+    # Invalid gpu type in fleet_resource
+    env.reset("fleet_resource", scenario_id="small_fleet")
+    r_bad_gpu = env.step({"allocations": {"model_a": {"gpus": "four"}, "model_b": {"gpus": 2}}})
+    assert r_bad_gpu["reward"]["score"] == 0.01
+
+    # Kernel latency buffer stays bounded
+    kernel = AgenticKernel()
+    assert kernel._latencies.maxlen == 10_000
+    score, _ = score_precision_layer("ffn", "INVALID")
+    assert score == 0.01

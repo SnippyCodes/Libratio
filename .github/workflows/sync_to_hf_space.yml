@@ -15,6 +15,13 @@ jobs:
         with:
           fetch-depth: 0
           lfs: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run tests before deploying
+        run: |
+          pip install -r requirements.txt pytest pytest-asyncio
+          pytest -q
       - name: Push to hub
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}

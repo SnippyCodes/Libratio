@@ -24,9 +24,16 @@ Why this beats $match:
 import os
 import json
 from typing import Optional
-from google import genai
-from google.genai import types as genai_types
 from dotenv import load_dotenv
+
+try:
+    from google import genai
+    from google.genai import types as genai_types
+    _GENAI_SDK_AVAILABLE = True
+except ImportError:
+    genai = None
+    genai_types = None
+    _GENAI_SDK_AVAILABLE = False
 
 load_dotenv()
 
@@ -39,13 +46,13 @@ EMBEDDING_DIM = 768
 _GEMINI_AVAILABLE = False
 _gemini_client = None
 
-if GEMINI_API_KEY:
+if GEMINI_API_KEY and _GENAI_SDK_AVAILABLE:
     try:
         _gemini_client = genai.Client(api_key=GEMINI_API_KEY)
         _GEMINI_AVAILABLE = True
     except Exception as e:
         print(f"[WARN] Gemini embedding setup failed: {e}. Using fallback embedder.")
-else:
+elif not GEMINI_API_KEY:
     print("[WARN] GEMINI_API_KEY not set. Using fallback embedder (no semantic search).")
 
 
@@ -188,9 +195,14 @@ def embed_trajectory(traj: dict) -> list[float]:
     return generate_embedding(text, task_type="RETRIEVAL_DOCUMENT")
 
 
-def embed_query(live_state: dict) -> list[float]:
-    """Generate an embedding vector for a live cluster state query."""
-    text = live_state_to_query_text(live_state)
+def embed_query(live_state: dict | str) -> list[float]:
+    """Generate an embedding vector for a live cluster state dict or raw search query."""
+    if isinstance(live_state, str):
+        text = live_state
+    elif isinstance(live_state, dict) and "query" in live_state and len(live_state) == 1:
+        text = str(live_state["query"])
+    else:
+        text = live_state_to_query_text(live_state)
     return generate_embedding(text, task_type="RETRIEVAL_QUERY")
 
 

@@ -1,46 +1,88 @@
 """
 FastAPI application for Libratio Fleet OpenEnv.
-Includes API endpoints and a lightweight frontend for demos.
+Includes per-session fleet isolation, rate limiting, optional API auth,
+and MongoDB Atlas analytics/search endpoints.
 """
+from collections import OrderedDict, deque
+from contextlib import asynccontextmanager
 from pathlib import Path
-from fastapi import FastAPI
+from typing import Dict, List, Optional
+import os
+import sys
+import threading
+import time
+
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from typing import List
-import sys, os
 from pymongo import MongoClient
 import certifi
-from dotenv import load_dotenv
 
 load_dotenv()
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-# ── ADK Agent (Google Cloud Agent Builder integration) ──
 try:
     from agent.adk_agent import run_fleet_task_with_adk, ADK_AVAILABLE
 except ImportError:
     ADK_AVAILABLE = False
+
     async def run_fleet_task_with_adk(task_id: str = "fleet_precision"):
         return {"error": "google-adk not installed", "adk_available": False}
 
-MONGO_URI = os.getenv("MONGO_URI")
-DB_NAME = "libratio"
-
 from environment.fleet_env import FleetEnvironment
 from server.models import (
-    ResetRequest, ResetResponse, StepResponse, StateResponse,
-    TaskDefinition, RewardPayload,
+    ResetResponse,
+    RewardPayload,
+    StateResponse,
+    StepResponse,
+    TaskDefinition,
 )
+
+MONGO_URI = os.getenv("MONGO_URI")
+DB_NAME = "libratio"
+MAX_SESSIONS = 256
+SESSION_TTL_SECONDS = 3600
+RATE_LIMIT_WINDOW_SECONDS = 60
+
+_mongo_client: Optional[MongoClient] = None
+_mongo_lock = threading.Lock()
+
+
+def _get_mongo_client() -> Optional[MongoClient]:
+    """Return a shared, pooled MongoClient with short selection timeout."""
+    global _mongo_client
+    if not MONGO_URI:
+        return None
+    with _mongo_lock:
+        if _mongo_client is None:
+            _mongo_client = MongoClient(
+                MONGO_URI,
+                tlsCAFile=certifi.where(),
+                serverSelectionTimeoutMS=5000,
+            )
+        return _mongo_client
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    yield
+    global _mongo_client
+    with _mongo_lock:
+        if _mongo_client is not None:
+            _mongo_client.close()
+            _mongo_client = None
+
 
 app = FastAPI(
     title="Libratio Fleet — Multi-Agent GPU Fleet Management",
     description="OpenEnv for multi-agent GPU cluster precision optimization and fleet oversight",
-    version="3.0.0"
+    version="3.0.0",
+    lifespan=lifespan,
 )
 
-# Allow browser frontends on any origin to call the API
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -61,8 +103,102 @@ if HF_GRAPHS_DIR.exists():
     app.mount("/hf_graphs", StaticFiles(directory=str(HF_GRAPHS_DIR)), name="hf_graphs")
 
 
-# Multi-agent fleet environment (new)
-fleet_env = FleetEnvironment()
+class _SessionStore:
+    """Thread-safe bounded LRU+TTL store isolating FleetEnvironment per caller."""
+
+    def __init__(self, max_sessions: int = MAX_SESSIONS, ttl_seconds: int = SESSION_TTL_SECONDS):
+        self.max_sessions = max_sessions
+        self.ttl_seconds = ttl_seconds
+        self._lock = threading.Lock()
+        self._sessions: OrderedDict[str, tuple[float, FleetEnvironment]] = OrderedDict()
+
+    def get_or_create(self, session_id: str) -> FleetEnvironment:
+        now = time.monotonic()
+        with self._lock:
+            expired = [
+                sid for sid, (ts, _) in self._sessions.items() if now - ts > self.ttl_seconds
+            ]
+            for sid in expired:
+                del self._sessions[sid]
+
+            if session_id in self._sessions:
+                _, env = self._sessions.pop(session_id)
+                self._sessions[session_id] = (now, env)
+                return env
+
+            while len(self._sessions) >= self.max_sessions:
+                self._sessions.popitem(last=False)
+
+            env = FleetEnvironment()
+            self._sessions[session_id] = (now, env)
+            return env
+
+
+_session_store = _SessionStore()
+fleet_env = _session_store.get_or_create("default")
+
+
+def _resolve_session_id(request: Request, payload: Optional[dict] = None) -> str:
+    """Extract session_id from body, header, or cookie; fall back to 'default'."""
+    if isinstance(payload, dict) and payload.get("session_id"):
+        return str(payload["session_id"])[:128]
+    header_sid = request.headers.get("x-session-id")
+    if header_sid:
+        return header_sid[:128]
+    cookie_sid = request.cookies.get("libratio_sid")
+    if cookie_sid:
+        return cookie_sid[:128]
+    return "default"
+
+
+_rate_lock = threading.Lock()
+_rate_buckets: Dict[str, deque] = {}
+
+
+def _enforce_rate_limit(request: Request, bucket: str, max_calls: int = 20) -> None:
+    """Simple per-IP sliding-window rate limiter to protect heavy/paid endpoints."""
+    client_ip = request.client.host if request.client else "unknown"
+    key = f"{bucket}:{client_ip}"
+    now = time.monotonic()
+    with _rate_lock:
+        dq = _rate_buckets.setdefault(key, deque())
+        while dq and now - dq[0] > RATE_LIMIT_WINDOW_SECONDS:
+            dq.popleft()
+        if len(dq) >= max_calls:
+            raise HTTPException(status_code=429, detail="Rate limit exceeded. Try again shortly.")
+        dq.append(now)
+
+
+def _require_api_auth(
+    authorization: Optional[str] = Header(default=None),
+    x_api_key: Optional[str] = Header(default=None),
+    allow_unconfigured: bool = False,
+) -> None:
+    """Protect costly/mutating endpoints with LIBRATIO_API_KEY when configured."""
+    expected_key = os.getenv("LIBRATIO_API_KEY", "").strip()
+    if not expected_key:
+        if allow_unconfigured:
+            return
+        if os.getenv("LIBRATIO_ALLOW_UNAUTH_ADK", "false").lower() == "true":
+            return
+        raise HTTPException(
+            status_code=403,
+            detail="Endpoint disabled until LIBRATIO_API_KEY (or LIBRATIO_ALLOW_UNAUTH_ADK=true) is set.",
+        )
+
+    bearer = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        bearer = authorization[7:].strip()
+    provided = x_api_key or bearer
+    if provided != expected_key:
+        raise HTTPException(status_code=401, detail="Invalid or missing API key.")
+
+
+def _require_search_auth(
+    authorization: Optional[str] = Header(default=None),
+    x_api_key: Optional[str] = Header(default=None),
+) -> None:
+    _require_api_auth(authorization=authorization, x_api_key=x_api_key, allow_unconfigured=True)
 
 
 def _clamp_score(raw_score) -> float:
@@ -97,28 +233,40 @@ def health():
     }
 
 
-
-
 # ═══════════════════════════════════════════════════════════
 # FLEET MODE — Multi-agent fleet endpoints
 # ═══════════════════════════════════════════════════════════
 
 @app.get("/fleet/tasks", response_model=List[TaskDefinition])
 def get_fleet_tasks() -> List[TaskDefinition]:
-    return [TaskDefinition(**t) for t in fleet_env.TASK_DEFS]
+    return [TaskDefinition(**t) for t in FleetEnvironment.TASK_DEFS]
 
 
 @app.post("/fleet/reset", response_model=ResetResponse)
-def reset_fleet(payload: dict = {}):
+def reset_fleet(request: Request, response: Response, payload: dict = {}):
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+    sid = _resolve_session_id(request, payload)
+    env = _session_store.get_or_create(sid)
     task_id = payload.get("task_id", "fleet_precision")
-    obs = fleet_env.reset(task_id)
+    scenario_id = payload.get("scenario_id")
+    try:
+        obs = env.reset(task_id, scenario_id=scenario_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if sid != "default" and not request.cookies.get("libratio_sid"):
+        response.set_cookie("libratio_sid", sid, httponly=True, samesite="lax")
     return ResetResponse(observation=obs)
 
 
 @app.post("/fleet/step", response_model=StepResponse)
-def step_fleet(payload: dict = {}):
+def step_fleet(request: Request, payload: dict = {}):
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+    sid = _resolve_session_id(request, payload)
+    env = _session_store.get_or_create(sid)
     action = payload.get("action", payload)
-    result = fleet_env.step(action)
+    result = env.step(action)
     clamped_score = _clamp_score(result["reward"]["score"])
     return StepResponse(
         observation=result["observation"],
@@ -132,27 +280,24 @@ def step_fleet(payload: dict = {}):
 
 
 @app.post("/fleet/state", response_model=StateResponse)
-def get_fleet_state():
-    s = fleet_env.state()
-    return StateResponse(**s)
+def get_fleet_state(request: Request, payload: dict = {}):
+    sid = _resolve_session_id(request, payload if isinstance(payload, dict) else None)
+    env = _session_store.get_or_create(sid)
+    return StateResponse(**env.state())
 
 
 @app.get("/api/analytics")
-def get_fleet_analytics():
-    """
-    Exposes real-time fleet analytics aggregated via MongoDB aggregation pipelines.
-    Provides performance stats per task and compares avg scores per model.
-    """
-    if not MONGO_URI:
+def get_fleet_analytics(request: Request):
+    """Expose fleet analytics aggregated via MongoDB pipelines."""
+    _enforce_rate_limit(request, "analytics", max_calls=30)
+    client_mongo = _get_mongo_client()
+    if client_mongo is None:
         return {"database_status": "not_configured", "error": "MONGO_URI not set in env"}
 
-    client_mongo = None
     try:
-        client_mongo = MongoClient(MONGO_URI, tlsCAFile=certifi.where(), serverSelectionTimeoutMS=30000)
         db_mongo = client_mongo[DB_NAME]
         runs_col = db_mongo["runs"]
 
-        # ── Pipeline 1: Task summary statistics ──
         pipeline_tasks = [
             {
                 "$group": {
@@ -165,221 +310,116 @@ def get_fleet_analytics():
                             "$cond": [{"$eq": ["$success", True]}, 1.0, 0.0]
                         }
                     },
-                    "total_runs": {"$sum": 1}
+                    "total_runs": {"$sum": 1},
                 }
             },
-            {"$sort": {"avg_score": -1}}
+            {"$sort": {"avg_score": -1}},
         ]
         task_stats = list(runs_col.aggregate(pipeline_tasks))
 
-        # ── Pipeline 2: Model performance comparisons ──
         pipeline_models = [
             {
                 "$group": {
-                    "_id": "$model_name",
+                    "_id": {"$ifNull": ["$model_name", "$model"]},
                     "avg_score": {"$avg": "$score"},
-                    "total_runs": {"$sum": 1}
+                    "total_runs": {"$sum": 1},
                 }
             },
-            {"$sort": {"avg_score": -1}}
+            {"$sort": {"avg_score": -1}},
         ]
         model_stats = list(runs_col.aggregate(pipeline_models))
 
-        # Format aggregation outputs into user-friendly stats
-        formatted_tasks = []
-        for t in task_stats:
-            formatted_tasks.append({
-                "task_id": t["_id"],
-                "avg_score": round(t["avg_score"], 3),
-                "max_score": round(t["max_score"], 3),
-                "min_score": round(t["min_score"], 3),
-                "success_rate_pct": round(t["success_rate"] * 100, 1),
-                "total_runs": t["total_runs"]
-            })
+        formatted_tasks = [
+            {
+                "task_id": t.get("_id") or "unknown",
+                "avg_score": round(float(t.get("avg_score") or 0.0), 3),
+                "max_score": round(float(t.get("max_score") or 0.0), 3),
+                "min_score": round(float(t.get("min_score") or 0.0), 3),
+                "success_rate_pct": round(float(t.get("success_rate") or 0.0) * 100.0, 1),
+                "total_runs": int(t.get("total_runs") or 0),
+            }
+            for t in task_stats
+        ]
 
-        formatted_models = []
-        for m in model_stats:
-            formatted_models.append({
-                "model_name": m["_id"],
-                "avg_score": round(m["avg_score"], 3),
-                "total_runs": m["total_runs"]
-            })
+        formatted_models = [
+            {
+                "model_name": m.get("_id") or "unknown",
+                "avg_score": round(float(m.get("avg_score") or 0.0), 3),
+                "total_runs": int(m.get("total_runs") or 0),
+            }
+            for m in model_stats
+        ]
 
         return {
             "database_status": "connected",
-            "total_runs_logged": sum(t["total_runs"] for t in task_stats),
+            "total_runs_logged": sum(t["total_runs"] for t in formatted_tasks),
             "task_analytics": formatted_tasks,
-            "model_analytics": formatted_models
+            "model_analytics": formatted_models,
         }
     except Exception as e:
-        return {
-            "database_status": "failed_connection",
-            "error": str(e)
-        }
-    finally:
-        if client_mongo:
-            client_mongo.close()
+        return {"database_status": "failed_connection", "error": str(e)}
 
 
 @app.get("/api/search")
-def search_trajectories(query: str, type: str = "hybrid", limit: int = 5):
-    """
-    Search historical trajectories using MongoDB Atlas Search.
-    Supports 'text' (full-text search), 'vector' (semantic vector search),
-    or 'hybrid' (combined RRF fusion).
-    """
-    if not MONGO_URI:
+def search_trajectories(
+    request: Request,
+    query: str,
+    type: str = "hybrid",
+    limit: int = 5,
+    _auth: None = Depends(_require_search_auth),
+):
+    """Search historical trajectories using shared MongoDB Atlas Search helpers."""
+    _enforce_rate_limit(request, "search", max_calls=20)
+    if not query.strip():
+        raise HTTPException(status_code=400, detail="Query parameter must not be empty.")
+    safe_limit = max(1, min(int(limit), 50))
+
+    client_mongo = _get_mongo_client()
+    if client_mongo is None:
         return {"error": "MONGO_URI not set in env"}
-        
-    client_mongo = None
+
     try:
-        client_mongo = MongoClient(MONGO_URI, tlsCAFile=certifi.where(), serverSelectionTimeoutMS=30000)
-        db_mongo = client_mongo[DB_NAME]
-        collection = db_mongo["trajectories"]
-        
+        from mongodb_vector import (
+            hybrid_search_similar_trajectories,
+            text_search_similar_trajectories,
+            vector_search_similar_trajectories,
+        )
+
+        collection = client_mongo[DB_NAME]["trajectories"]
         if type == "text":
-            from mongodb_vector import text_search_similar_trajectories
-            results = text_search_similar_trajectories(collection, query, top_k=limit)
+            results = text_search_similar_trajectories(collection, query, top_k=safe_limit)
         elif type == "vector":
-            from mongodb_vector import generate_embedding
-            query_vector = generate_embedding(query, task_type="RETRIEVAL_QUERY")
-            pipeline = [
-                {
-                    "$vectorSearch": {
-                        "index": "trajectory_vector_index",
-                        "path": "embedding",
-                        "queryVector": query_vector,
-                        "numCandidates": limit * 10,
-                        "limit": limit,
-                    }
-                },
-                {
-                    "$addFields": {
-                        "vector_score": {"$meta": "vectorSearchScore"}
-                    }
-                },
-                {
-                    "$project": {
-                        "embedding": 0
-                    }
-                }
-            ]
-            results = list(collection.aggregate(pipeline))
-            for res in results:
-                res["_id"] = str(res["_id"])
-        else: # hybrid
-            from mongodb_vector import generate_embedding
-            query_vector = generate_embedding(query, task_type="RETRIEVAL_QUERY")
-            
-            # Vector Search Pipeline
-            vector_pipeline = [
-                {
-                    "$vectorSearch": {
-                        "index": "trajectory_vector_index",
-                        "path": "embedding",
-                        "queryVector": query_vector,
-                        "numCandidates": limit * 10,
-                        "limit": limit * 2,
-                    }
-                },
-                {
-                    "$addFields": {
-                        "vector_score": {"$meta": "vectorSearchScore"}
-                    }
-                },
-                {
-                    "$project": {
-                        "embedding": 0
-                    }
-                }
-            ]
-            
-            # Text Search Pipeline
-            text_pipeline = [
-                {
-                    "$search": {
-                        "index": "trajectory_text_search_index",
-                        "text": {
-                            "query": query,
-                            "path": ["embedding_source_text", "failure_reason", "model_name", "outcome"]
-                        }
-                    }
-                },
-                {
-                    "$addFields": {
-                        "search_score": {"$meta": "searchScore"}
-                    }
-                },
-                {
-                    "$limit": limit * 2
-                },
-                {
-                    "$project": {
-                        "embedding": 0
-                    }
-                }
-            ]
-            
-            vector_results = list(collection.aggregate(vector_pipeline))
-            text_results = list(collection.aggregate(text_pipeline))
-            
-            # RRF merge
-            K = 60
-            rrf_scores = {}
-            doc_map = {}
-            
-            for rank, doc in enumerate(vector_results):
-                doc_id = str(doc["_id"])
-                doc_map[doc_id] = doc
-                rrf_scores[doc_id] = rrf_scores.get(doc_id, 0.0) + (1.0 / (K + rank + 1))
-                doc["vector_rank"] = rank + 1
-                
-            for rank, doc in enumerate(text_results):
-                doc_id = str(doc["_id"])
-                if doc_id not in doc_map:
-                    doc_map[doc_id] = doc
-                else:
-                    if "search_score" in doc:
-                        doc_map[doc_id]["search_score"] = doc["search_score"]
-                rrf_scores[doc_id] = rrf_scores.get(doc_id, 0.0) + (1.0 / (K + rank + 1))
-                doc_map[doc_id]["text_rank"] = rank + 1
-                
-            sorted_ids = sorted(rrf_scores.keys(), key=lambda x: rrf_scores[x], reverse=True)
-            results = []
-            for doc_id in sorted_ids[:limit]:
-                doc = doc_map[doc_id]
-                doc["rrf_score"] = rrf_scores[doc_id]
-                doc["_id"] = doc_id
-                results.append(doc)
-                
-        return {"status": "success", "query": query, "type": type, "count": len(results), "results": results}
+            results = vector_search_similar_trajectories(
+                collection, {"query": query}, top_k=safe_limit
+            )
+        else:
+            results = hybrid_search_similar_trajectories(
+                collection, query, {"query": query}, top_k=safe_limit
+            )
+
+        return {
+            "status": "success",
+            "query": query,
+            "type": type,
+            "count": len(results),
+            "results": results,
+        }
     except Exception as e:
         return {"status": "error", "message": str(e)}
-    finally:
-        if client_mongo:
-            client_mongo.close()
 
 
 # ═══════════════════════════════════════════════════════════
 # AGENTIC KERNEL — Live Performance Benchmarking
-# Proves the core Agentic Kernel thesis: pure-math physics
-# evaluation runs in microseconds, not the 100ms+ of Docker/VM
-# sandboxes. These endpoints let the frontend visualize this
-# in real time.
 # ═══════════════════════════════════════════════════════════
 
 @app.get("/kernel/benchmark")
-def kernel_benchmark():
-    """
-    Run a live benchmark of the Agentic Kernel physics engine.
-    Evaluates N trajectories and returns precise timing data
-    to prove microsecond-latency evaluation.
-    """
-    import time
+def kernel_benchmark(request: Request):
+    """Run a live benchmark of the Agentic Kernel physics engine."""
+    _enforce_rate_limit(request, "benchmark", max_calls=15)
     import random as _rnd
     from environment.physics_model import (
-        compute_training_cost,
         compute_hardware_safety,
+        compute_training_cost,
         score_precision_layer,
     )
 
@@ -391,7 +431,6 @@ def kernel_benchmark():
         "layernorm": 0.05, "output": 0.10,
     }
 
-    # --- Phase 1: Benchmark compute_training_cost ---
     start = time.perf_counter_ns()
     for _ in range(NUM_TRAJECTORIES):
         strategy = {l: _rnd.choice(precisions) for l in layers}
@@ -403,7 +442,6 @@ def kernel_benchmark():
         )
     cost_ns = time.perf_counter_ns() - start
 
-    # --- Phase 2: Benchmark hardware safety checks ---
     start = time.perf_counter_ns()
     for _ in range(NUM_TRAJECTORIES):
         strategy = {l: _rnd.choice(precisions) for l in layers}
@@ -417,15 +455,12 @@ def kernel_benchmark():
         )
     safety_ns = time.perf_counter_ns() - start
 
-    # --- Phase 3: Benchmark per-layer scoring ---
     start = time.perf_counter_ns()
     for _ in range(NUM_TRAJECTORIES):
         for l in layers:
             score_precision_layer(l, _rnd.choice(precisions))
     scoring_ns = time.perf_counter_ns() - start
 
-    # --- Phase 4: Full environment reset+step cycle ---
-    from environment.fleet_env import FleetEnvironment
     bench_env = FleetEnvironment()
     start = time.perf_counter_ns()
     cycle_count = 200
@@ -434,18 +469,17 @@ def kernel_benchmark():
         bench_env.step({
             "precision_strategy": {
                 "embedding": "FP32", "attention": "BF16", "ffn": "FP8",
-                "layernorm": "BF16", "output": "FP32"
+                "layernorm": "BF16", "output": "FP32",
             },
-            "reasoning": "benchmark"
+            "reasoning": "benchmark",
         })
     env_ns = time.perf_counter_ns() - start
 
     total_ns = cost_ns + safety_ns + scoring_ns
     per_trajectory_us = (total_ns / NUM_TRAJECTORIES) / 1000
 
-    # Docker/VM comparison (published industry data)
-    docker_cold_start_ms = 150  # Typical Docker container cold start
-    microvm_cold_start_ms = 125  # Firecracker MicroVM
+    docker_cold_start_ms = 150
+    microvm_cold_start_ms = 125
 
     return {
         "kernel_version": "1.0.0",
@@ -476,16 +510,17 @@ def kernel_benchmark():
 
 @app.get("/kernel/profile")
 def kernel_profile():
-    """
-    Profile each kernel module (physics sub-system) individually.
-    Returns per-module timing and a breakdown of what the kernel evaluates.
-    """
-    import time
+    """Profile each kernel module individually."""
     from environment.physics_model import (
-        BYTES_PER_PARAM, STABILITY_SCORE, THROUGHPUT_MULTIPLIER,
-        ACCURACY_PENALTY, POWER_DRAW_MULTIPLIER,
-        compute_training_cost, compute_hardware_safety, score_precision_layer,
+        ACCURACY_PENALTY,
+        BYTES_PER_PARAM,
+        POWER_DRAW_MULTIPLIER,
+        STABILITY_SCORE,
+        THROUGHPUT_MULTIPLIER,
+        compute_hardware_safety,
         compute_network_topology,
+        compute_training_cost,
+        score_precision_layer,
     )
 
     layers = ["embedding", "attention", "ffn", "layernorm", "output"]
@@ -497,9 +532,8 @@ def kernel_profile():
         "embedding": "FP32", "attention": "BF16", "ffn": "FP8",
         "layernorm": "BF16", "output": "FP32",
     }
-    params = 7_000_000_000  # 7B model
+    params = 7_000_000_000
 
-    # Profile each function
     modules = {}
 
     start = time.perf_counter_ns()
@@ -513,7 +547,7 @@ def kernel_profile():
             "cost_usd": result["cost_usd"],
             "estimated_stable": result["estimated_stable"],
             "accuracy_retention": result["accuracy_retention"],
-        }
+        },
     }
 
     start = time.perf_counter_ns()
@@ -526,13 +560,13 @@ def kernel_profile():
             "memory_utilization_pct": hw["memory_utilization_pct"],
             "thermal_risk": hw["thermal_risk"],
             "overall_safe": hw["overall_safe"],
-        }
+        },
     }
 
     start = time.perf_counter_ns()
     layer_results = {}
     for l in layers:
-        score, feedback = score_precision_layer(l, strategy.get(l, "FP32"))
+        score, _ = score_precision_layer(l, strategy.get(l, "FP32"))
         layer_results[l] = {"score": score, "precision": strategy.get(l, "FP32")}
     modules["scoring_kernel"] = {
         "latency_us": round((time.perf_counter_ns() - start) / 1000, 2),
@@ -549,7 +583,7 @@ def kernel_profile():
             "topology": net["topology"],
             "effective_throughput_pct": net["effective_throughput_pct"],
             "bottleneck_risk": net["bottleneck_risk"],
-        }
+        },
     }
 
     total_latency = sum(m["latency_us"] for m in modules.values())
@@ -565,7 +599,7 @@ def kernel_profile():
             "stability_rules": sum(len(v) for v in STABILITY_SCORE.values()),
             "throughput_rules": sum(len(v) for v in THROUGHPUT_MULTIPLIER.values()),
             "source": "NVIDIA Transformer Engine + Micikevicius et al. 2018/2022",
-        }
+        },
     }
 
 
@@ -574,43 +608,34 @@ def main():
     uvicorn.run("server.app:app", host="0.0.0.0", port=7860)
 
 
-# ═══════════════════════════════════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════
 # GOOGLE ADK AGENT ENDPOINTS
-# Demonstrates Google Cloud Agent Builder + MongoDB MCP integration
-# ═══════════════════════════════════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════
 
 @app.get("/adk/status")
 def adk_status():
-    """
-    Check whether the Google ADK agent and MongoDB MCP server are available.
-    """
+    """Check whether the Google ADK agent and MongoDB MCP server are available."""
     return {
         "adk_available": ADK_AVAILABLE,
         "mongodb_mcp": "enabled" if ADK_AVAILABLE else "requires google-adk and mcp packages",
         "agent_model": os.getenv("ADK_MODEL", "gemini-2.0-flash"),
-        "install_command": "pip install google-adk mcp" if not ADK_AVAILABLE else None,
+        "install_command": "pip install -r requirements-extras.txt" if not ADK_AVAILABLE else None,
         "description": "Google Cloud Agent Builder (ADK) + MongoDB MCP Server integration",
     }
 
 
 @app.post("/adk/run")
-async def run_adk_agent(payload: dict = {}):
-    """
-    Run the Libratio Fleet Agent using Google ADK + MongoDB MCP Server.
-
-    This is the core hackathon demo endpoint:
-    - Uses Google ADK (Agent Development Kit) as the orchestration framework
-    - Gemini 2.0 Flash as the reasoning model
-    - MongoDB MCP Server as the partner superpower (tool calls via Model Context Protocol)
-    - Fleet physics tools for environment interaction
-
-    Body: {"task_id": "fleet_precision"}
-    Valid task_ids: fleet_precision, fleet_oversight, fleet_resource, fleet_recovery
-    """
+async def run_adk_agent(
+    request: Request,
+    payload: dict = {},
+    _auth: None = Depends(_require_api_auth),
+):
+    """Run the Libratio Fleet Agent using Google ADK + MongoDB MCP Server."""
+    _enforce_rate_limit(request, "adk_run", max_calls=5)
     if not ADK_AVAILABLE:
         return {
             "error": "Google ADK not installed",
-            "fix": "pip install google-adk mcp",
+            "fix": "pip install -r requirements-extras.txt",
             "adk_available": False,
         }
 
@@ -618,10 +643,9 @@ async def run_adk_agent(payload: dict = {}):
     valid_tasks = ["fleet_precision", "fleet_oversight", "fleet_resource", "fleet_recovery"]
 
     if task_id not in valid_tasks:
-        return {"error": f"Invalid task_id. Choose from: {valid_tasks}"}
+        raise HTTPException(status_code=400, detail=f"Invalid task_id. Choose from: {valid_tasks}")
 
     try:
-        import asyncio
         result = await run_fleet_task_with_adk(task_id)
         return {
             "status": "completed",
@@ -640,4 +664,3 @@ async def run_adk_agent(payload: dict = {}):
 
 if __name__ == "__main__":
     main()
-

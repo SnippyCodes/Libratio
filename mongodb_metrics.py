@@ -12,6 +12,7 @@ Why Time Series Collections?
 """
 
 import os
+import threading
 from datetime import datetime, timezone
 from pymongo import MongoClient
 import certifi
@@ -23,14 +24,24 @@ MONGO_URI = os.getenv("MONGO_URI")
 DB_NAME = "libratio"
 METRICS_COLLECTION = "gpu_telemetry_metrics"
 
+_metrics_client = None
+_metrics_lock = threading.Lock()
+
 
 def get_mongo_client():
+    """Return a shared, pooled MongoClient with a 5s selection timeout."""
+    global _metrics_client
     if not MONGO_URI:
         return None
-    try:
-        return MongoClient(MONGO_URI, tlsCAFile=certifi.where(), serverSelectionTimeoutMS=30000)
-    except Exception:
-        return None
+    with _metrics_lock:
+        if _metrics_client is None:
+            try:
+                _metrics_client = MongoClient(
+                    MONGO_URI, tlsCAFile=certifi.where(), serverSelectionTimeoutMS=5000
+                )
+            except Exception:
+                return None
+        return _metrics_client
 
 
 def create_metrics_timeseries_collection() -> bool:
@@ -47,14 +58,9 @@ def create_metrics_timeseries_collection() -> bool:
     # Check if the collection already exists
     if METRICS_COLLECTION in db.list_collection_names():
         print(f"  [INFO] Time Series collection '{METRICS_COLLECTION}' already exists.")
-        client.close()
         return True
 
     try:
-        # Create a native time-series collection in MongoDB
-        # - timeField: "timestamp" (specifies the date field in each document)
-        # - metaField: "metadata" (specifies the tags used to categorize the metrics)
-        # - granularity: "seconds" (tells MongoDB to optimize for sub-minute updates)
         db.create_collection(
             METRICS_COLLECTION,
             timeseries={
@@ -64,12 +70,10 @@ def create_metrics_timeseries_collection() -> bool:
             }
         )
         print(f"  [OK] Created native MongoDB Time Series collection '{METRICS_COLLECTION}'!")
-        client.close()
         return True
     except Exception as e:
         print(f"  [WARN] Failed to create native Time Series collection: {e}")
         print("     (Usually means the database user does not have 'createCollection' permission)")
-        client.close()
         return False
 
 
@@ -93,7 +97,6 @@ def log_step_metrics(
         db = client[DB_NAME]
         col = db[METRICS_COLLECTION]
 
-        # Structure for Time Series: timeField (timestamp) + metaField (metadata) + measurements
         metric_doc = {
             "timestamp": datetime.now(timezone.utc),
             "metadata": {
@@ -108,12 +111,8 @@ def log_step_metrics(
         }
 
         col.insert_one(metric_doc)
-        client.close()
         return True
     except Exception:
-        # Fail silently to prevent telemetry logging from crashing the main inference run
-        if client:
-            client.close()
         return False
 
 

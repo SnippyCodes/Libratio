@@ -375,12 +375,16 @@ print(f"LoRA adapter: {OUT_DIR}")
 print(f"Merged model: {MERGED_DIR}")
 print("\nTo download, run in a new cell:")
 print("  from google.colab import files")
-print("  !zip -r fleet_model.zip ./results")
+print("  import shutil; shutil.make_archive('fleet_model', 'zip', './results')")
 print("  files.download('fleet_model.zip')")
-print("  files.download('<path-from-artifact_paths.reward_curve_png>')")
-print("  files.download('<path-from-artifact_paths.loss_curve_png>')")
 
-!zip -r fleet_adapter.zip results/qlora_grpo_fleet/ results/training_logs.json
+import shutil
+if os.path.exists("results/qlora_grpo_fleet"):
+    shutil.make_archive("fleet_adapter", "zip", "results/qlora_grpo_fleet")
 
-from google.colab import files
-files.download('fleet_adapter.zip')
+try:
+    from google.colab import files
+    if os.path.exists("fleet_adapter.zip"):
+        files.download("fleet_adapter.zip")
+except ImportError:
+    pass

@@ -40,16 +40,20 @@ def _init_direct_mode():
 
 def _init_server_mode():
     """Initialize server mode (HTTP calls to running server)."""
+    import uuid
     import httpx
     env_url = os.getenv("ENV_URL", "http://localhost:7860")
     fleet_url = f"{env_url}/fleet"
+    headers = {"X-Session-ID": f"train-{uuid.uuid4().hex}"}
 
     def reset_fn(task_id: str) -> Dict:
-        res = httpx.post(f"{fleet_url}/reset", json={"task_id": task_id}, timeout=30.0)
+        res = httpx.post(f"{fleet_url}/reset", json={"task_id": task_id}, headers=headers, timeout=30.0)
+        res.raise_for_status()
         return res.json()["observation"]
 
     def step_fn(action: Dict) -> Dict[str, Any]:
-        res = httpx.post(f"{fleet_url}/step", json={"action": action}, timeout=30.0)
+        res = httpx.post(f"{fleet_url}/step", json={"action": action}, headers=headers, timeout=30.0)
+        res.raise_for_status()
         data = res.json()
         return {
             "observation": data.get("observation"),

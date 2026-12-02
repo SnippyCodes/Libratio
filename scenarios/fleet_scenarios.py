@@ -388,6 +388,72 @@ FLEET_SCENARIOS = {
         ],
         "max_steps_per_task": 5,
     },
+
+    # Multi-Vendor Hardware: AMD Instinct MI300X (192GB HBM3 per GPU)
+    "amd_mi300x_fleet": {
+        "scenario_id": "amd_mi300x_fleet",
+        "description": "2 large models on 4 AMD MI300X GPUs (192GB VRAM each) — high memory capacity with FP8 support",
+        "cluster": {
+            "hardware_profile": "amd_mi300x",
+            "vendor": "AMD",
+            "total_gpus": 4,
+            "gpu_memory_gb": 192.0,
+            "total_memory_gb": 768.0,
+            "cost_per_gpu_hour_usd": 3.50,
+        },
+        "models": [
+            {
+                "model_id": "model_a",
+                "name": "LLaMA-3-70B",
+                "total_params": 70_000_000_000,
+                "layer_distribution": DENSE_DISTRIBUTION,
+                "priority": 2,
+                "priority_reason": "Flagship 70B training on high-VRAM MI300X nodes",
+            },
+            {
+                "model_id": "model_b",
+                "name": "Mixtral-8x7B",
+                "total_params": 46_000_000_000,
+                "layer_distribution": MOE_DISTRIBUTION,
+                "priority": 1,
+                "priority_reason": "MoE training utilizing MI300X memory headroom",
+            },
+        ],
+        "max_steps_per_task": 5,
+    },
+
+    # Multi-Vendor Hardware: Google Cloud TPU v5p (95GB HBM, INT8 supported, FP8 unsupported)
+    "google_tpu_fleet": {
+        "scenario_id": "google_tpu_fleet",
+        "description": "2 models on 4 Google TPU v5p chips — INT8 supported, FP8 unsupported",
+        "cluster": {
+            "hardware_profile": "google_tpu_v5p",
+            "vendor": "Google",
+            "total_gpus": 4,
+            "gpu_memory_gb": 95.0,
+            "total_memory_gb": 380.0,
+            "cost_per_gpu_hour_usd": 2.20,
+        },
+        "models": [
+            {
+                "model_id": "model_a",
+                "name": "LLaMA-3-13B",
+                "total_params": 13_000_000_000,
+                "layer_distribution": DENSE_DISTRIBUTION,
+                "priority": 2,
+                "priority_reason": "Primary TPU fine-tuning workload — must use INT8/BF16",
+            },
+            {
+                "model_id": "model_b",
+                "name": "CodeLLaMA-7B",
+                "total_params": 7_000_000_000,
+                "layer_distribution": CODE_DISTRIBUTION,
+                "priority": 1,
+                "priority_reason": "Code generation run on shared TPU slice",
+            },
+        ],
+        "max_steps_per_task": 5,
+    },
 }
 
 

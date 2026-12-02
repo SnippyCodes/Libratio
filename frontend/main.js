@@ -14,6 +14,9 @@ const trainedData = [0.1];
 const baselineData = [0.1];
 
 const $ = (id) => document.getElementById(id);
+const TAB_SESSION_ID = (typeof crypto !== "undefined" && crypto.randomUUID)
+  ? crypto.randomUUID()
+  : `tab-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 
 const taskSelect = $("taskSelect");
 const resetBtn = $("resetBtn");
@@ -425,9 +428,11 @@ resetBtn.addEventListener("click", async () => {
 
   try {
     const res = await fetch("/fleet/reset", {
-      method: "POST", headers: { "Content-Type": "application/json" },
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Session-ID": TAB_SESSION_ID },
       body: JSON.stringify({ task_id: taskSelect.value })
     });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     currentObs = data.observation || data;
 
@@ -480,9 +485,11 @@ stepBtn.addEventListener("click", async () => {
     }
 
     const res = await fetch("/fleet/step", {
-      method: "POST", headers: { "Content-Type": "application/json" },
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Session-ID": TAB_SESSION_ID },
       body: JSON.stringify({ action })
     });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     currentObs = data.observation || {};
     stepCount++;
