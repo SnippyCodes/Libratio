@@ -33,6 +33,7 @@ class StepRequest(BaseModel):
 
 class ResetResponse(BaseModel):
     observation: Dict[str, Any]
+    session_id: Optional[str] = None
 
 
 class StateResponse(BaseModel):

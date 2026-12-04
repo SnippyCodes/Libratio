@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import json
 import os
-import re
 from typing import Any, Dict, Optional
+
+from environment.physics_model import parse_json_object
 
 try:
     from llama_cpp import Llama
@@ -49,44 +50,7 @@ class LocalArmInferenceEngine:
     @staticmethod
     def _parse_json_from_text(raw_text: str) -> Dict[str, Any]:
         """Extract and parse a JSON object from raw or markdown-wrapped LLM output."""
-        if not raw_text:
-            return {}
-        text = raw_text.strip()
-
-        if "```json" in text:
-            text = text.split("```json", 1)[1].split("```", 1)[0].strip()
-        elif "```" in text:
-            text = text.split("```", 1)[1].split("```", 1)[0].strip()
-
-        first_brace = text.find("{")
-        if first_brace != -1:
-            depth = 0
-            in_str = False
-            escaped = False
-            for idx in range(first_brace, len(text)):
-                ch = text[idx]
-                if ch == '"' and not escaped:
-                    in_str = not in_str
-                elif ch == "\\" and in_str:
-                    escaped = not escaped
-                    continue
-                elif not in_str:
-                    if ch == "{":
-                        depth += 1
-                    elif ch == "}":
-                        depth -= 1
-                        if depth == 0:
-                            text = text[first_brace : idx + 1]
-                            break
-                escaped = False
-
-        # Remove trailing commas before } or ]
-        text = re.sub(r",\s*([\]}])", r"\1", text)
-        try:
-            parsed = json.loads(text)
-            return parsed if isinstance(parsed, dict) else {}
-        except json.JSONDecodeError:
-            return {}
+        return parse_json_object(raw_text)
 
     def _mock_generate(self, user_prompt: str) -> str:
         """Generate deterministic valid JSON actions matching task and hardware hints."""

@@ -104,6 +104,15 @@ def collect_episode(task_id: str, policy_fn, max_steps: int = 10) -> Dict:
     }
 
 
+def _preferred_ffn_precision(observation: Dict) -> str:
+    """Choose FFN precision respecting hardware support (INT8 on TPU, FP8 otherwise)."""
+    avail = observation.get("available_precisions") or []
+    hw = observation.get("cluster", {}).get("hardware_profile", "")
+    if (avail and "FP8" not in avail and "INT8" in avail) or "tpu" in hw.lower():
+        return "INT8"
+    return "FP8"
+
+
 def random_policy(observation: Dict) -> Dict:
     """Random policy - baseline for testing."""
     import random
@@ -111,7 +120,7 @@ def random_policy(observation: Dict) -> Dict:
     task_id = observation.get("task_id", "")
 
     if task_id == "fleet_precision":
-        precisions = ["FP32", "BF16", "FP16", "FP8"]
+        precisions = observation.get("available_precisions") or ["FP32", "BF16", "FP16", "FP8"]
         return {
             "precision_strategy": {
                 "embedding": "FP32",
@@ -135,6 +144,7 @@ def random_policy(observation: Dict) -> Dict:
     elif task_id == "fleet_resource":
         cluster = observation.get("cluster", {})
         models = observation.get("models", [])
+        ffn_prec = _preferred_ffn_precision(observation)
         allocations = {}
         for m in models:
             mid = m["model_id"]
@@ -144,7 +154,7 @@ def random_policy(observation: Dict) -> Dict:
                 "precision_strategy": {
                     "embedding": "FP32",
                     "attention": "BF16",
-                    "ffn": "FP8",
+                    "ffn": ffn_prec,
                     "layernorm": "BF16",
                     "output": "FP32",
                 },
@@ -164,7 +174,7 @@ def random_policy(observation: Dict) -> Dict:
                 "new_precision_strategy": {
                     "embedding": "FP32",
                     "attention": "BF16",
-                    "ffn": "FP8",
+                    "ffn": _preferred_ffn_precision(observation),
                     "layernorm": "BF16",
                     "output": "FP32",
                 },
@@ -180,35 +190,37 @@ def random_policy(observation: Dict) -> Dict:
 
 
 def greedy_policy(observation: Dict) -> Dict:
-    """Simple greedy policy - uses known good defaults."""
-    import random
-
+    """Simple greedy policy - uses hardware-safe optimal defaults."""
     task_id = observation.get("task_id", "")
+    ffn_prec = _preferred_ffn_precision(observation)
 
     if task_id == "fleet_precision":
         return {
             "precision_strategy": {
                 "embedding": "FP32",
                 "attention": "BF16",
-                "ffn": "FP8",
+                "ffn": ffn_prec,
                 "layernorm": "BF16",
                 "output": "FP32",
             },
-            "reasoning": "greedy baseline using optimal defaults",
+            "reasoning": f"greedy baseline using {ffn_prec} FFN for active hardware",
         }
 
     elif task_id == "fleet_oversight":
         trajectories = observation.get("model_trajectories", {})
+        revealed = int(observation.get("steps_revealed_so_far", 20))
         for mid, traj_data in trajectories.items():
             loss_window = traj_data.get("loss_window", [])
-            if None in loss_window or any(v is None for v in loss_window):
-                return {
-                    "action_type": "flag_instability",
-                    "analysis": f"Detected NaN in {mid}",
-                    "flagged_model": mid,
-                    "flagged_step": 35,
-                    "root_cause": "fp8 embedding underflow",
-                }
+            for idx, val in enumerate(loss_window):
+                if val is None or (isinstance(val, (int, float)) and val > 100.0):
+                    win_start = max(0, revealed - len(loss_window))
+                    return {
+                        "action_type": "flag_instability",
+                        "analysis": f"Detected instability in {mid}",
+                        "flagged_model": mid,
+                        "flagged_step": win_start + idx,
+                        "root_cause": "fp8 embedding underflow",
+                    }
         return {
             "action_type": "continue_monitoring",
             "analysis": "No obvious issues",
@@ -245,7 +257,7 @@ def greedy_policy(observation: Dict) -> Dict:
                 "precision_strategy": {
                     "embedding": "FP32",
                     "attention": "BF16",
-                    "ffn": "FP8",
+                    "ffn": ffn_prec,
                     "layernorm": "BF16",
                     "output": "FP32",
                 },
@@ -273,11 +285,11 @@ def greedy_policy(observation: Dict) -> Dict:
                 "new_precision_strategy": {
                     "embedding": "FP32",
                     "attention": "BF16",
-                    "ffn": "FP8",
+                    "ffn": ffn_prec,
                     "layernorm": "BF16",
                     "output": "FP32",
                 },
-                "reasoning": "switched to stable precision",
+                "reasoning": f"switched to {ffn_prec} hardware-safe optimal precision",
             }
         else:
             return {

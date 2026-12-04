@@ -7,10 +7,14 @@ from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Dict, List, Optional
+import hmac
+import logging
 import os
+import re
 import sys
 import threading
 import time
+import uuid
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
@@ -46,6 +50,9 @@ DB_NAME = "libratio"
 MAX_SESSIONS = 256
 SESSION_TTL_SECONDS = 3600
 RATE_LIMIT_WINDOW_SECONDS = 60
+MAX_RATE_BUCKETS = 2048
+
+logger = logging.getLogger("libratio.server")
 
 _mongo_client: Optional[MongoClient] = None
 _mongo_lock = threading.Lock()
@@ -83,12 +90,15 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+_cors_env = os.getenv("CORS_ALLOW_ORIGINS", "http://localhost:7860,http://127.0.0.1:7860")
+_cors_origins = [o.strip() for o in _cors_env.split(",") if o.strip()]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_cors_origins,
     allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "Authorization", "X-API-Key", "X-Session-ID"],
 )
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -138,67 +148,90 @@ _session_store = _SessionStore()
 fleet_env = _session_store.get_or_create("default")
 
 
-def _resolve_session_id(request: Request, payload: Optional[dict] = None) -> str:
-    """Extract session_id from body, header, or cookie; fall back to 'default'."""
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+def _sanitize_session_id(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    val = str(raw).strip()[:128]
+    return val if _SESSION_ID_RE.match(val) else None
+
+
+def _resolve_session_id(request: Request, payload: Optional[dict] = None) -> Optional[str]:
+    """Extract validated session_id from body, header, or cookie if supplied."""
     if isinstance(payload, dict) and payload.get("session_id"):
-        return str(payload["session_id"])[:128]
-    header_sid = request.headers.get("x-session-id")
+        sid = _sanitize_session_id(payload.get("session_id"))
+        if sid:
+            return sid
+    header_sid = _sanitize_session_id(request.headers.get("x-session-id"))
     if header_sid:
-        return header_sid[:128]
-    cookie_sid = request.cookies.get("libratio_sid")
+        return header_sid
+    cookie_sid = _sanitize_session_id(request.cookies.get("libratio_sid"))
     if cookie_sid:
-        return cookie_sid[:128]
-    return "default"
+        return cookie_sid
+    return None
 
 
 _rate_lock = threading.Lock()
-_rate_buckets: Dict[str, deque] = {}
+_rate_buckets: OrderedDict[str, deque] = OrderedDict()
 
 
 def _enforce_rate_limit(request: Request, bucket: str, max_calls: int = 20) -> None:
-    """Simple per-IP sliding-window rate limiter to protect heavy/paid endpoints."""
+    """Bounded per-IP sliding-window rate limiter to protect heavy/paid endpoints."""
     client_ip = request.client.host if request.client else "unknown"
     key = f"{bucket}:{client_ip}"
     now = time.monotonic()
     with _rate_lock:
-        dq = _rate_buckets.setdefault(key, deque())
+        stale_keys = [
+            k for k, d in _rate_buckets.items()
+            if not d or now - d[-1] > RATE_LIMIT_WINDOW_SECONDS
+        ]
+        for k in stale_keys:
+            del _rate_buckets[k]
+
+        dq = _rate_buckets.get(key)
+        if dq is None:
+            while len(_rate_buckets) >= MAX_RATE_BUCKETS:
+                _rate_buckets.popitem(last=False)
+            dq = deque()
+        else:
+            _rate_buckets.move_to_end(key)
+
         while dq and now - dq[0] > RATE_LIMIT_WINDOW_SECONDS:
             dq.popleft()
         if len(dq) >= max_calls:
+            _rate_buckets[key] = dq
             raise HTTPException(status_code=429, detail="Rate limit exceeded. Try again shortly.")
         dq.append(now)
+        _rate_buckets[key] = dq
 
 
 def _require_api_auth(
     authorization: Optional[str] = Header(default=None),
     x_api_key: Optional[str] = Header(default=None),
-    allow_unconfigured: bool = False,
 ) -> None:
-    """Protect costly/mutating endpoints with LIBRATIO_API_KEY when configured."""
+    """Protect costly/DB/admin endpoints with LIBRATIO_API_KEY (fail closed by default)."""
     expected_key = os.getenv("LIBRATIO_API_KEY", "").strip()
     if not expected_key:
-        if allow_unconfigured:
-            return
-        if os.getenv("LIBRATIO_ALLOW_UNAUTH_ADK", "false").lower() == "true":
+        allow_unauth = (
+            os.getenv("LIBRATIO_ALLOW_UNAUTH", "false").lower() == "true"
+            or os.getenv("LIBRATIO_ALLOW_UNAUTH_ADK", "false").lower() == "true"
+            or os.getenv("ENV", "production").lower() == "development"
+        )
+        if allow_unauth:
             return
         raise HTTPException(
             status_code=403,
-            detail="Endpoint disabled until LIBRATIO_API_KEY (or LIBRATIO_ALLOW_UNAUTH_ADK=true) is set.",
+            detail="Endpoint disabled until LIBRATIO_API_KEY (or LIBRATIO_ALLOW_UNAUTH=true) is set.",
         )
 
     bearer = ""
     if authorization and authorization.lower().startswith("bearer "):
         bearer = authorization[7:].strip()
-    provided = x_api_key or bearer
-    if provided != expected_key:
+    provided = (x_api_key or bearer or "").strip()
+    if not provided or not hmac.compare_digest(provided.encode("utf-8"), expected_key.encode("utf-8")):
         raise HTTPException(status_code=401, detail="Invalid or missing API key.")
-
-
-def _require_search_auth(
-    authorization: Optional[str] = Header(default=None),
-    x_api_key: Optional[str] = Header(default=None),
-) -> None:
-    _require_api_auth(authorization=authorization, x_api_key=x_api_key, allow_unconfigured=True)
 
 
 def _clamp_score(raw_score) -> float:
@@ -246,7 +279,7 @@ def get_fleet_tasks() -> List[TaskDefinition]:
 def reset_fleet(request: Request, response: Response, payload: dict = {}):
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
-    sid = _resolve_session_id(request, payload)
+    sid = _resolve_session_id(request, payload) or uuid.uuid4().hex
     env = _session_store.get_or_create(sid)
     task_id = payload.get("task_id", "fleet_precision")
     scenario_id = payload.get("scenario_id")
@@ -254,16 +287,17 @@ def reset_fleet(request: Request, response: Response, payload: dict = {}):
         obs = env.reset(task_id, scenario_id=scenario_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if sid != "default" and not request.cookies.get("libratio_sid"):
+    if not request.cookies.get("libratio_sid") or request.cookies.get("libratio_sid") != sid:
         response.set_cookie("libratio_sid", sid, httponly=True, samesite="lax")
-    return ResetResponse(observation=obs)
+    response.headers["X-Session-ID"] = sid
+    return ResetResponse(observation=obs, session_id=sid)
 
 
 @app.post("/fleet/step", response_model=StepResponse)
 def step_fleet(request: Request, payload: dict = {}):
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
-    sid = _resolve_session_id(request, payload)
+    sid = _resolve_session_id(request, payload) or "default"
     env = _session_store.get_or_create(sid)
     action = payload.get("action", payload)
     result = env.step(action)
@@ -281,20 +315,22 @@ def step_fleet(request: Request, payload: dict = {}):
 
 @app.post("/fleet/state", response_model=StateResponse)
 def get_fleet_state(request: Request, payload: dict = {}):
-    sid = _resolve_session_id(request, payload if isinstance(payload, dict) else None)
+    sid = _resolve_session_id(request, payload if isinstance(payload, dict) else None) or "default"
     env = _session_store.get_or_create(sid)
     return StateResponse(**env.state())
 
 
 @app.get("/api/analytics")
-def get_fleet_analytics(request: Request):
+def get_fleet_analytics(
+    request: Request,
+    _auth: None = Depends(_require_api_auth),
+):
     """Expose fleet analytics aggregated via MongoDB pipelines."""
     _enforce_rate_limit(request, "analytics", max_calls=30)
-    client_mongo = _get_mongo_client()
-    if client_mongo is None:
-        return {"database_status": "not_configured", "error": "MONGO_URI not set in env"}
-
     try:
+        client_mongo = _get_mongo_client()
+        if client_mongo is None:
+            return {"database_status": "not_configured", "error": "MONGO_URI not set in env"}
         db_mongo = client_mongo[DB_NAME]
         runs_col = db_mongo["runs"]
 
@@ -356,8 +392,9 @@ def get_fleet_analytics(request: Request):
             "task_analytics": formatted_tasks,
             "model_analytics": formatted_models,
         }
-    except Exception as e:
-        return {"database_status": "failed_connection", "error": str(e)}
+    except Exception:
+        logger.exception("Analytics query failed")
+        return {"database_status": "failed_connection", "error": "Analytics query failed."}
 
 
 @app.get("/api/search")
@@ -366,7 +403,7 @@ def search_trajectories(
     query: str,
     type: str = "hybrid",
     limit: int = 5,
-    _auth: None = Depends(_require_search_auth),
+    _auth: None = Depends(_require_api_auth),
 ):
     """Search historical trajectories using shared MongoDB Atlas Search helpers."""
     _enforce_rate_limit(request, "search", max_calls=20)
@@ -374,11 +411,10 @@ def search_trajectories(
         raise HTTPException(status_code=400, detail="Query parameter must not be empty.")
     safe_limit = max(1, min(int(limit), 50))
 
-    client_mongo = _get_mongo_client()
-    if client_mongo is None:
-        return {"error": "MONGO_URI not set in env"}
-
     try:
+        client_mongo = _get_mongo_client()
+        if client_mongo is None:
+            return {"error": "MONGO_URI not set in env"}
         from mongodb_vector import (
             hybrid_search_similar_trajectories,
             text_search_similar_trajectories,
@@ -404,8 +440,9 @@ def search_trajectories(
             "count": len(results),
             "results": results,
         }
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
+    except Exception:
+        logger.exception("Trajectory search failed")
+        return {"status": "error", "message": "Search query failed."}
 
 
 # ═══════════════════════════════════════════════════════════
@@ -413,7 +450,10 @@ def search_trajectories(
 # ═══════════════════════════════════════════════════════════
 
 @app.get("/kernel/benchmark")
-def kernel_benchmark(request: Request):
+def kernel_benchmark(
+    request: Request,
+    _auth: None = Depends(_require_api_auth),
+):
     """Run a live benchmark of the Agentic Kernel physics engine."""
     _enforce_rate_limit(request, "benchmark", max_calls=15)
     import random as _rnd
@@ -423,7 +463,7 @@ def kernel_benchmark(request: Request):
         score_precision_layer,
     )
 
-    NUM_TRAJECTORIES = 1000
+    NUM_TRAJECTORIES = 250
     precisions = ["FP32", "BF16", "FP16", "FP8"]
     layers = ["embedding", "attention", "ffn", "layernorm", "output"]
     layer_dist = {
@@ -463,7 +503,7 @@ def kernel_benchmark(request: Request):
 
     bench_env = FleetEnvironment()
     start = time.perf_counter_ns()
-    cycle_count = 200
+    cycle_count = 50
     for _ in range(cycle_count):
         bench_env.reset("fleet_precision")
         bench_env.step({
@@ -654,10 +694,11 @@ async def run_adk_agent(
             "partner_integration": "MongoDB MCP Server (@mongodb-js/mongodb-mcp-server)",
             **result,
         }
-    except Exception as e:
+    except Exception:
+        logger.exception("ADK agent run failed")
         return {
             "status": "error",
-            "error": str(e),
+            "error": "ADK agent execution failed.",
             "task_id": task_id,
         }
 

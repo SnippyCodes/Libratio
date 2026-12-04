@@ -30,14 +30,14 @@ def load_training_metrics(logs_path: str) -> Dict[str, List[float]]:
 
     for step in sorted(by_step):
         entry = by_step[step]
-        reward = entry.get("reward", entry.get("rewards/mean"))
+        reward = entry.get("reward", entry.get("rewards/mean", entry.get("rewards/fleet_reward_function/mean")))
         loss = entry.get("loss")
         if reward is None and loss is None:
             continue
         steps.append(step)
         rewards.append(float(reward) if reward is not None else float("nan"))
         losses.append(float(loss) if loss is not None else float("nan"))
-        std_val = entry.get("reward_std", entry.get("rewards/std", 0.0))
+        std_val = entry.get("reward_std", entry.get("rewards/std", entry.get("rewards/fleet_reward_function/std", 0.0)))
         reward_stds.append(float(std_val) if std_val is not None else 0.0)
         comp_len = entry.get("completion_length", entry.get("completions/mean_length", 0.0))
         completion_lengths.append(float(comp_len) if comp_len is not None else 0.0)
@@ -149,7 +149,10 @@ def generate_graphs(
     if os.path.exists(eval_path):
         with open(eval_path, "r", encoding="utf-8") as fh:
             eval_data = json.load(fh)
-        summary = eval_data.get("overall", {})
+        summary = {
+            k: v for k, v in eval_data.get("overall", {}).items()
+            if v.get("mean_score") is not None
+        }
         if summary:
             labels = list(summary.keys())
             scores = [float(summary[k]["mean_score"]) for k in labels]

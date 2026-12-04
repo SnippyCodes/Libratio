@@ -12,12 +12,13 @@ Usage:
 """
 import argparse
 import os
-import re
 import json
 import uuid
 import httpx
 from datetime import datetime, timezone
 from dotenv import load_dotenv
+
+from environment.physics_model import parse_json_object
 
 try:
     from openai import OpenAI
@@ -177,6 +178,55 @@ RESPOND WITH: {"reasoning": "detailed explanation of why recovery will be stable
 }
 
 
+def resolve_llm_route(
+    task_id: str = None,
+    model_override: str = None,
+    base_url_override: str = None,
+    api_key_override: str = None,
+) -> tuple[str, str, str]:
+    """Resolve (model, base_url, api_key) without overriding custom local endpoints."""
+    hf_env_token = os.getenv("HF_TOKEN")
+    has_hf_token = bool(hf_env_token and hf_env_token != "not-needed")
+    groq_key = os.getenv("GROQ_API_KEY")
+    api_base = os.getenv("API_BASE_URL", API_BASE_URL)
+    model_name = os.getenv("MODEL_NAME", MODEL_NAME)
+    hf_base = os.getenv("HF_MODEL_URL", HF_MODEL_URL).removesuffix("/chat/completions").rstrip("/")
+    hf_model = os.getenv("HF_MODEL_NAME", HF_MODEL_NAME)
+    is_custom_endpoint = bool(
+        api_base and "api.openai.com" not in api_base and "api.groq.com" not in api_base
+    )
+
+    if model_override:
+        current_model = model_override
+        current_base_url = base_url_override or api_base
+        default_key = (
+            hf_env_token
+            if "huggingface.co" in current_base_url
+            else (groq_key if "groq.com" in current_base_url else (os.getenv("OPENAI_API_KEY") or hf_env_token or "not-needed"))
+        )
+        current_api_key = api_key_override or default_key
+    elif is_custom_endpoint:
+        current_model = model_name
+        current_base_url = api_base
+        current_api_key = hf_env_token or groq_key or "not-needed"
+    elif task_id in ["fleet_precision", "fleet_recovery"] and has_hf_token:
+        current_model = hf_model
+        current_base_url = hf_base
+        current_api_key = hf_env_token
+    elif task_id in ["fleet_oversight", "fleet_resource"] or "groq.com" in api_base:
+        current_model = os.environ.get("MODEL_NAME", "llama-3.3-70b-versatile")
+        current_base_url = "https://api.groq.com/openai/v1"
+        current_api_key = groq_key
+    else:
+        current_model = model_name
+        current_base_url = api_base
+        current_api_key = hf_env_token
+
+    if not current_api_key:
+        raise ValueError(f"Required API key not found in environment for {current_base_url}")
+    return current_model, current_base_url, current_api_key
+
+
 def call_llm(
     system_prompt: str,
     observation: dict,
@@ -185,6 +235,7 @@ def call_llm(
     model_override: str = None,
     base_url_override: str = None,
     api_key_override: str = None,
+    raise_on_error: bool = False,
 ) -> dict:
     """Call the LLM with the observation and return parsed JSON action."""
     # Route to local Arm64 inference engine if configured and no remote model is forced
@@ -206,33 +257,15 @@ def call_llm(
     user_msg = f"Current environment state:\n{json.dumps(observation, indent=2, default=str)}\n\nProvide your action as JSON."
     messages.append({"role": "user", "content": user_msg})
 
-    # Dynamic routing: custom HF model for precision/recovery when HF_TOKEN is set, Groq for oversight/resource
-    hf_env_token = os.getenv("HF_TOKEN")
-    has_hf_token = bool(hf_env_token and hf_env_token != "not-needed")
-
-    if model_override:
-        current_model = model_override
-        current_base_url = base_url_override or API_BASE_URL
-        current_api_key = api_key_override or (hf_env_token if "huggingface.co" in current_base_url else os.getenv("GROQ_API_KEY"))
-    elif task_id in ["fleet_oversight", "fleet_resource"] or "groq.com" in API_BASE_URL:
-        current_model = os.environ.get("MODEL_NAME", "llama-3.3-70b-versatile")
-        current_base_url = "https://api.groq.com/openai/v1"
-        current_api_key = os.getenv("GROQ_API_KEY")
-    elif task_id in ["fleet_precision", "fleet_recovery"] and has_hf_token:
-        current_model = HF_MODEL_NAME
-        current_base_url = HF_BASE_URL
-        current_api_key = hf_env_token
-    else:
-        current_model = MODEL_NAME
-        current_base_url = API_BASE_URL
-        current_api_key = hf_env_token
-
-    if not current_api_key:
-        raise ValueError(f"Required API key not found in environment for {current_base_url}")
-
-    local_client = _get_openai_client(current_api_key, current_base_url)
-
     try:
+        current_model, current_base_url, current_api_key = resolve_llm_route(
+            task_id=task_id,
+            model_override=model_override,
+            base_url_override=base_url_override,
+            api_key_override=api_key_override,
+        )
+        local_client = _get_openai_client(current_api_key, current_base_url)
+
         response = local_client.chat.completions.create(
             model=current_model,
             messages=messages,
@@ -240,35 +273,13 @@ def call_llm(
             max_tokens=600,
         )
         content = response.choices[0].message.content.strip()
-
-        # Extract the first matching JSON object by brace counting
-        first_brace = content.find('{')
-        if first_brace != -1:
-            count = 0
-            in_string = False
-            escape = False
-            for i in range(first_brace, len(content)):
-                char = content[i]
-                if char == '"' and not escape:
-                    in_string = not in_string
-                elif char == '\\' and in_string:
-                    escape = not escape
-                    continue
-                elif not in_string:
-                    if char == '{':
-                        count += 1
-                    elif char == '}':
-                        count -= 1
-                        if count == 0:
-                            content = content[first_brace:i+1]
-                            break
-                escape = False
-
-        # Strip trailing commas inside objects or arrays (common LLM generation issue)
-        content = re.sub(r",\s*([\]}])", r"\1", content)
-
-        return json.loads(content)
+        parsed = parse_json_object(content)
+        if not parsed:
+            raise ValueError(f"Could not parse JSON object from LLM response: {content[:120]}")
+        return parsed
     except Exception as e:
+        if raise_on_error:
+            raise
         print(f"  LLM Error: {e}")
         return None
 
@@ -455,7 +466,7 @@ def run_eval(
 
     if not baselines_only:
         t_model = trained_model or HF_MODEL_NAME
-        t_base_url = HF_BASE_URL if "huggingface.co" in HF_BASE_URL else API_BASE_URL
+        t_base_url = HF_BASE_URL
         t_key = os.getenv("HF_TOKEN")
 
         def trained_policy(obs):
@@ -466,6 +477,7 @@ def run_eval(
                 model_override=t_model,
                 base_url_override=t_base_url,
                 api_key_override=t_key,
+                raise_on_error=True,
             )
             return act if isinstance(act, dict) else {}
 
@@ -483,6 +495,7 @@ def run_eval(
                     model_override=base_model,
                     base_url_override=b_url,
                     api_key_override=b_key,
+                    raise_on_error=True,
                 )
                 return act if isinstance(act, dict) else {}
 
@@ -494,18 +507,33 @@ def run_eval(
     for agent_name, policy_fn in agents.items():
         all_means = []
         all_passes = []
+        error_msg = None
         for scen in eval_scenarios:
-            stats = _evaluate_policy_local(task_id, scen, policy_fn, episodes)
+            try:
+                stats = _evaluate_policy_local(task_id, scen, policy_fn, episodes)
+            except Exception as exc:
+                error_msg = str(exc)
+                by_scenario.setdefault(scen, {})[agent_name] = {"error": error_msg}
+                break
             by_scenario.setdefault(scen, {})[agent_name] = stats
             all_means.append(stats["mean_score"])
             all_passes.append(stats["pass_rate_pct"])
 
-        overall[agent_name] = {
-            "mean_score": round(sum(all_means) / max(len(all_means), 1), 4),
-            "pass_rate_pct": round(sum(all_passes) / max(len(all_passes), 1), 1),
-            "scenarios": len(eval_scenarios),
-            "episodes_per_scenario": episodes,
-        }
+        if error_msg is not None:
+            overall[agent_name] = {
+                "mean_score": None,
+                "pass_rate_pct": None,
+                "error": error_msg,
+                "scenarios": 0,
+                "episodes_per_scenario": episodes,
+            }
+        else:
+            overall[agent_name] = {
+                "mean_score": round(sum(all_means) / max(len(all_means), 1), 4),
+                "pass_rate_pct": round(sum(all_passes) / max(len(all_passes), 1), 1),
+                "scenarios": len(eval_scenarios),
+                "episodes_per_scenario": episodes,
+            }
 
     report = {
         "task_id": task_id,
@@ -527,7 +555,10 @@ def run_eval(
     print(f"{'Agent':<38} {'Mean':>8} {'Pass%':>8} {'Scenarios':>10}")
     print("-" * 68)
     for agent_name, st in overall.items():
-        print(f"{agent_name:<38} {st['mean_score']:>8.3f} {st['pass_rate_pct']:>7.1f}% {st['scenarios']:>10}")
+        if st.get("error"):
+            print(f"{agent_name:<38} {'ERROR':>8} {'--':>8} {st['error'][:40]}")
+        else:
+            print(f"{agent_name:<38} {st['mean_score']:>8.3f} {st['pass_rate_pct']:>7.1f}% {st['scenarios']:>10}")
     return report
 
 

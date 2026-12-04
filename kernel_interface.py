@@ -13,8 +13,8 @@ from environment.physics_model import (
     BYTES_PER_PARAM, STABILITY_SCORE, THROUGHPUT_MULTIPLIER, ACCURACY_PENALTY,
     POWER_DRAW_MULTIPLIER, H100_COST_PER_HOUR_USD, GPU_TDP_WATTS,
     MEMORY_UTILIZATION_DANGER, MEMORY_UTILIZATION_WARNING, POWER_UTILIZATION_DANGER,
-    compute_training_cost, compute_hardware_safety, score_precision_layer,
-    compute_network_topology,
+    check_precision_strategy_ird, compute_training_cost, compute_hardware_safety,
+    score_precision_layer, compute_network_topology,
 )
 
 def _clamp(s: float) -> float:
@@ -49,13 +49,9 @@ class PrecisionKernel(KernelModule):
         # Load active hardware profile name
         hw_profile = cluster.get("hardware_profile", state.get("hardware_profile", "nvidia_h100"))
 
-        vals = list(strategy.values())
-        if vals and all(v in ("FP8", "INT8") for v in vals):
-            return {"score": 0.01, "feedback": "IRD: All-FP8/INT8 crash", "details": {"ird_violation": True}}
-        if vals and all(v == "FP32" for v in vals):
-            return {"score": 0.01, "feedback": "IRD: All-FP32 waste", "details": {"ird_violation": True}}
-        if not strategy:
-            return {"score": 0.01, "feedback": "IRD: Empty strategy", "details": {"ird_violation": True}}
+        is_ird, _, ird_msg = check_precision_strategy_ird(strategy)
+        if is_ird:
+            return {"score": 0.01, "feedback": ird_msg, "details": {"ird_violation": True}}
 
         metrics = compute_training_cost(total_params=params, precision_strategy=strategy, layer_distribution=layer_dist, hardware_profile=hw_profile)
         if metrics.get("unsupported_precisions"):

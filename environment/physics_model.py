@@ -66,6 +66,9 @@ GPU COST MODEL:
   Speed multiplier directly reduces GPU-hours needed → directly reduces dollar cost
 """
 
+import json
+import re
+
 # ── Memory (bytes per trainable parameter) ──────────────────────────────────
 # Source: IEEE 754 standard; FP8 = 1 byte (E4M3 format used by NVIDIA TE)
 BYTES_PER_PARAM = {
@@ -238,6 +241,61 @@ HARDWARE_PROFILES = {
 def get_hardware_profile(hardware_profile: str = "nvidia_h100") -> dict:
     """Return the hardware capability profile, defaulting to NVIDIA H100."""
     return HARDWARE_PROFILES.get(hardware_profile, HARDWARE_PROFILES["nvidia_h100"])
+
+
+def parse_json_object(raw_text: str) -> dict:
+    """Extract and parse the first JSON object from raw or markdown-fenced LLM output."""
+    import json
+    import re
+
+    if not raw_text:
+        return {}
+    text = str(raw_text).strip()
+    if "```json" in text:
+        text = text.split("```json", 1)[1].split("```", 1)[0].strip()
+    elif "```" in text:
+        text = text.split("```", 1)[1].split("```", 1)[0].strip()
+
+    first_brace = text.find("{")
+    if first_brace != -1:
+        depth = 0
+        in_str = False
+        escaped = False
+        for idx in range(first_brace, len(text)):
+            ch = text[idx]
+            if ch == '"' and not escaped:
+                in_str = not in_str
+            elif ch == "\\" and in_str:
+                escaped = not escaped
+                continue
+            elif not in_str:
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        text = text[first_brace : idx + 1]
+                        break
+            escaped = False
+
+    text = re.sub(r",\s*([\]}])", r"\1", text)
+    try:
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def check_precision_strategy_ird(strategy: object) -> tuple[bool, float, str]:
+    """Detect degenerate precision strategies (empty, all-FP8/INT8, all-FP32)."""
+    if not isinstance(strategy, dict) or not strategy:
+        return True, -0.4, "IRD: Empty or invalid precision strategy"
+    values = list(strategy.values())
+    if values and all(v in ("FP8", "INT8") for v in values):
+        return True, -0.5, "IRD: All-FP8/INT8 is degenerate — training would crash on embedding+output"
+    if values and all(v == "FP32" for v in values):
+        return True, -0.2, "IRD: All-FP32 wastes fleet resources — zero optimization"
+    return False, 0.0, ""
 
 
 # Safety thresholds — crossing these risks hardware damage or job failure
@@ -495,6 +553,66 @@ BANDWIDTH_GBS = {
     "NVLink_v4": 450.0,      # H100 intra-node (900GB/s bidirectional)
     "InfiniBand_NDR": 50.0,  # 400Gbps cross-node networking
 }
+
+def check_precision_strategy_ird(strategy) -> tuple:
+    """Detect degenerate mixed-precision strategies (Inverse Reward Design)."""
+    if not isinstance(strategy, dict) or not strategy:
+        return True, -0.4, "IRD: Empty or invalid precision strategy"
+    values = list(strategy.values())
+    if values and all(v in ("FP8", "INT8") for v in values):
+        return True, -0.5, "IRD: All-FP8/INT8 is degenerate — training would crash on embedding+output"
+    if values and all(v == "FP32" for v in values):
+        return True, -0.2, "IRD: All-FP32 wastes fleet resources — zero optimization"
+    return False, 0.0, ""
+
+
+def parse_json_object(raw_text: str, raise_on_error: bool = False) -> dict:
+    """Extract the first balanced JSON object from raw or markdown-fenced LLM output."""
+    if not raw_text:
+        if raise_on_error:
+            raise ValueError("Empty LLM response")
+        return {}
+    text = str(raw_text).strip()
+    if "```json" in text:
+        text = text.split("```json", 1)[1].split("```", 1)[0].strip()
+    elif "```" in text:
+        text = text.split("```", 1)[1].split("```", 1)[0].strip()
+
+    first_brace = text.find("{")
+    if first_brace != -1:
+        depth = 0
+        in_str = False
+        escaped = False
+        for idx in range(first_brace, len(text)):
+            ch = text[idx]
+            if ch == '"' and not escaped:
+                in_str = not in_str
+            elif ch == "\\" and in_str:
+                escaped = not escaped
+                continue
+            elif not in_str:
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        text = text[first_brace : idx + 1]
+                        break
+            escaped = False
+
+    text = re.sub(r",\s*([\]}])", r"\1", text)
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        if raise_on_error:
+            raise
+        return {}
+    if not isinstance(parsed, dict):
+        if raise_on_error:
+            raise ValueError("Expected JSON object")
+        return {}
+    return parsed
+
 
 def compute_network_topology(
     topology_type: str,

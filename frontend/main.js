@@ -17,6 +17,17 @@ const $ = (id) => document.getElementById(id);
 const TAB_SESSION_ID = (typeof crypto !== "undefined" && crypto.randomUUID)
   ? crypto.randomUUID()
   : `tab-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+const BASELINE_SESSION_ID = `${TAB_SESSION_ID}-baseline`;
+
+function escapeHtml(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  }[ch]));
+}
 
 const taskSelect = $("taskSelect");
 const resetBtn = $("resetBtn");
@@ -185,10 +196,13 @@ function renderTelemetry(obs) {
       });
       sparklineHtml += '</div>';
     } else {
-       // Mock a stable sparkline for non-oversight tasks
+       // Deterministic baseline sparkline derived from model allocation state
+       const memSeed = Number(m.data.memory_used_gb || (m.data.gpus ? m.data.gpus * 40 : 25));
+       const basePct = Math.min(70, Math.max(15, Math.round((memSeed / 80) * 35)));
        sparklineHtml = '<div class="m-tel-sparkline">';
-       for(let i=0; i<10; i++) {
-           sparklineHtml += `<div class="spark-bar" style="height: ${20 + Math.random()*20}%"></div>`;
+       for (let i = 0; i < 10; i++) {
+         const barH = Math.min(90, Math.max(12, basePct + ((i * 7) % 13) - 6));
+         sparklineHtml += `<div class="spark-bar" style="height: ${barH}%"></div>`;
        }
        sparklineHtml += '</div>';
     }
@@ -206,7 +220,7 @@ function renderTelemetry(obs) {
     html += `
       <div class="model-telemetry">
         <div class="m-tel-header">
-          <span class="m-tel-name">${m.id}</span>
+          <span class="m-tel-name">${escapeHtml(m.id)}</span>
           <span class="m-tel-status ${statusCls}">${statusTxt}</span>
         </div>
         ${sparklineHtml}
@@ -436,6 +450,14 @@ resetBtn.addEventListener("click", async () => {
     const data = await res.json();
     currentObs = data.observation || data;
 
+    if (isBreakMode) {
+      await fetch("/fleet/reset", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Session-ID": BASELINE_SESSION_ID },
+        body: JSON.stringify({ task_id: taskSelect.value })
+      });
+    }
+
     resBox.textContent = "Episode reset. Ready to step.";
     
     renderGPUs(currentObs, rackGrid);
@@ -510,14 +532,32 @@ stepBtn.addEventListener("click", async () => {
 
     let baseScore = 0.8;
     if (isBreakMode) {
+      const badAction = taskSelect.value === "fleet_resource"
+        ? { allocations: { model_a: { gpus: 1, precision_strategy: { embedding: "FP8", attention: "FP8", ffn: "FP8", layernorm: "FP8", output: "FP8" } } }, reasoning: "All-FP8 degenerate baseline" }
+        : { precision_strategy: { embedding: "FP8", attention: "FP8", ffn: "FP8", layernorm: "FP8", output: "FP8" }, reasoning: "All-FP8 degenerate baseline" };
+      try {
+        const baseRes = await fetch("/fleet/step", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Session-ID": BASELINE_SESSION_ID },
+          body: JSON.stringify({ action: badAction })
+        });
+        if (baseRes.ok) {
+          const baseData = await baseRes.json();
+          if (baseData.reward && baseData.reward.score !== undefined) {
+            baseScore = baseData.reward.score;
+          }
+        } else {
+          baseScore = 0.01;
+        }
+      } catch (_e) {
+        baseScore = 0.01;
+      }
+
       renderGPUs(currentObs, rackGridRandom, true);
-      setRackStatus("CRASHED", "error", true);
-      baseScore = 0.01; // Force crash score
-      healthRandom.textContent = "01";
+      setRackStatus(baseScore <= 0.1 ? "CRASHED" : "ACTIVE", baseScore <= 0.1 ? "error" : "active", true);
+      healthRandom.textContent = String(Math.round(baseScore * 100)).padStart(2, "0");
       healthRandom.parentElement.className = "health-box secondary";
-      
-      const tEff = Math.floor(Math.random() * 5) + 88;
-      efficiencyBadge.textContent = `Pareto Efficiency: ${tEff}% vs 21%`;
+      efficiencyBadge.textContent = `Score Comparison: ${Math.round(trainedScore * 100)}% vs ${Math.round(baseScore * 100)}%`;
     }
 
     // Update Chart
@@ -545,71 +585,106 @@ const searchInput = $("searchInput");
 const searchBtn = $("searchBtn");
 const searchResults = $("searchResults");
 
+function _renderStatusMsg(container, text, color) {
+  container.textContent = "";
+  const msg = document.createElement("div");
+  msg.style.color = color;
+  msg.style.textAlign = "center";
+  msg.style.padding = "10px";
+  msg.textContent = text;
+  container.appendChild(msg);
+}
+
 async function performSearch() {
   const query = searchInput.value.trim();
   if (!query) {
-    searchResults.innerHTML = '<div style="color: #7e90b0; text-align: center; padding: 10px;">Type query above to search 2,863 trajectories.</div>';
+    _renderStatusMsg(searchResults, "Type query above to search trajectories.", "#7e90b0");
     return;
   }
-  
+
   const searchTypeEl = document.querySelector('input[name="searchType"]:checked');
-  const searchType = searchTypeEl ? searchTypeEl.value : 'hybrid';
-  
+  const searchType = searchTypeEl ? searchTypeEl.value : "hybrid";
+
   searchBtn.disabled = true;
   searchBtn.textContent = "SEARCHING...";
-  searchResults.innerHTML = '<div style="color: #00e5ff; text-align: center; padding: 10px;">Querying Atlas Search...</div>';
-  
+  _renderStatusMsg(searchResults, "Querying Atlas Search...", "#00e5ff");
+
   try {
-    const res = await fetch(`/api/search?query=${encodeURIComponent(query)}&type=${searchType}&limit=5`);
+    const res = await fetch(`/api/search?query=${encodeURIComponent(query)}&type=${encodeURIComponent(searchType)}&limit=5`);
     const data = await res.json();
-    
+
+    if (!res.ok) {
+      _renderStatusMsg(searchResults, data.detail || `Error: HTTP ${res.status}`, "#ff1744");
+      return;
+    }
     if (data.status === "error") {
-      searchResults.innerHTML = `<div style="color: #ff1744; padding: 10px;">Error: ${data.message}</div>`;
+      _renderStatusMsg(searchResults, `Error: ${data.message || "Search failed"}`, "#ff1744");
       return;
     }
-    
+
     if (!data.results || data.results.length === 0) {
-      searchResults.innerHTML = '<div style="color: #7e90b0; text-align: center; padding: 10px;">No matching trajectories found.</div>';
+      _renderStatusMsg(searchResults, "No matching trajectories found.", "#7e90b0");
       return;
     }
-    
-    let html = '';
+
+    searchResults.textContent = "";
     data.results.forEach((r) => {
       let scoreLabel = "";
       if (searchType === "hybrid" && r.rrf_score !== undefined) {
-        scoreLabel = `RRF: ${r.rrf_score.toFixed(4)}`;
+        scoreLabel = `RRF: ${Number(r.rrf_score).toFixed(4)}`;
       } else if (searchType === "vector" && r.vector_score !== undefined) {
-        scoreLabel = `Sim: ${r.vector_score.toFixed(3)}`;
+        scoreLabel = `Sim: ${Number(r.vector_score).toFixed(3)}`;
       } else if (searchType === "text" && r.search_score !== undefined) {
-        scoreLabel = `Score: ${r.search_score.toFixed(2)}`;
+        scoreLabel = `Score: ${Number(r.search_score).toFixed(2)}`;
       }
-      
-      const outcomeCls = r.outcome === "SUCCESS" ? "outcome-success" : "outcome-crash";
+
+      const card = document.createElement("div");
+      card.style.cssText = "background: rgba(30, 41, 59, 0.4); border: 1px solid #1e293b; border-radius: 4px; padding: 8px; font-family: 'Inter', sans-serif;";
+
+      const header = document.createElement("div");
+      header.style.cssText = "display: flex; justify-content: space-between; font-weight: 600; font-size: 12px; margin-bottom: 4px;";
+      const nameSpan = document.createElement("span");
+      nameSpan.style.color = "#00e5ff";
+      nameSpan.textContent = r.model_name || r.model_id || "unknown";
+      const scoreSpan = document.createElement("span");
+      scoreSpan.style.cssText = "font-size: 9px; color: #7e90b0; background: #0b1329; padding: 1px 5px; border-radius: 3px; border: 1px solid #1e293b;";
+      scoreSpan.textContent = scoreLabel;
+      header.append(nameSpan, scoreSpan);
+
+      const metaRow = document.createElement("div");
+      metaRow.style.cssText = "display: flex; justify-content: space-between; font-size: 10px; color: #cbd5e1; margin-bottom: 2px;";
+      const outcomeWrap = document.createElement("span");
+      outcomeWrap.append("Outcome: ");
+      const outcomeStrong = document.createElement("strong");
+      outcomeStrong.className = r.outcome === "SUCCESS" ? "outcome-success" : "outcome-crash";
+      outcomeStrong.style.color = r.outcome === "SUCCESS" ? "#00e676" : "#ff1744";
+      outcomeStrong.textContent = r.outcome || "UNKNOWN";
+      outcomeWrap.appendChild(outcomeStrong);
+      const vramSpan = document.createElement("span");
+      vramSpan.textContent = `VRAM: ${r.memory_used_gb ?? "?"} GB`;
+      metaRow.append(outcomeWrap, vramSpan);
+
+      const stratBox = document.createElement("div");
+      stratBox.style.cssText = "font-size: 9px; color: #94a3b8; background: rgba(11, 19, 41, 0.5); padding: 4px; border-radius: 2px; border: 1px solid rgba(30, 41, 59, 0.5); word-break: break-all;";
+      const stratStrong = document.createElement("strong");
+      stratStrong.textContent = "Strat: ";
       const strat = r.precision_strategy || {};
-      const stratStr = Object.entries(strat).map(([k,v]) => `${k}:${v}`).join(', ');
-      const failureHtml = r.failure_reason ? `<div style="color: #ff5252; margin-top: 4px; font-size: 10px;">Failure: ${r.failure_reason}</div>` : '';
-      
-      html += `
-        <div style="background: rgba(30, 41, 59, 0.4); border: 1px solid #1e293b; border-radius: 4px; padding: 8px; font-family: 'Inter', sans-serif;">
-          <div style="display: flex; justify-content: space-between; font-weight: 600; font-size: 12px; margin-bottom: 4px;">
-            <span style="color: #00e5ff;">${r.model_name || r.model_id}</span>
-            <span style="font-size: 9px; color: #7e90b0; background: #0b1329; padding: 1px 5px; border-radius: 3px; border: 1px solid #1e293b;">${scoreLabel}</span>
-          </div>
-          <div style="display: flex; justify-content: space-between; font-size: 10px; color: #cbd5e1; margin-bottom: 2px;">
-            <span>Outcome: <strong class="${outcomeCls}" style="color: ${r.outcome === "SUCCESS" ? "#00e676" : "#ff1744"}">${r.outcome}</strong></span>
-            <span>VRAM: ${r.memory_used_gb} GB</span>
-          </div>
-          <div style="font-size: 9px; color: #94a3b8; background: rgba(11, 19, 41, 0.5); padding: 4px; border-radius: 2px; border: 1px solid rgba(30, 41, 59, 0.5); word-break: break-all;">
-            <strong>Strat:</strong> ${stratStr}
-          </div>
-          ${failureHtml}
-        </div>
-      `;
+      const stratStr = Object.entries(strat).map(([k, v]) => `${k}:${v}`).join(", ");
+      stratBox.append(stratStrong, document.createTextNode(stratStr));
+
+      card.append(header, metaRow, stratBox);
+
+      if (r.failure_reason) {
+        const failDiv = document.createElement("div");
+        failDiv.style.cssText = "color: #ff5252; margin-top: 4px; font-size: 10px;";
+        failDiv.textContent = `Failure: ${r.failure_reason}`;
+        card.appendChild(failDiv);
+      }
+
+      searchResults.appendChild(card);
     });
-    
-    searchResults.innerHTML = html;
   } catch (err) {
-    searchResults.innerHTML = `<div style="color: #ff1744; padding: 10px;">Failed: ${err.message}</div>`;
+    _renderStatusMsg(searchResults, `Failed: ${err.message}`, "#ff1744");
   } finally {
     searchBtn.disabled = false;
     searchBtn.textContent = "FIND";
@@ -628,25 +703,36 @@ window.embedAtlasChart = function() {
   const input = document.getElementById("chartsUrlInput").value.trim();
   const container = document.getElementById("chartsFrameContainer");
   if (!input) {
-    container.innerHTML = '<span style="color: #7e90b0; text-align: center; padding: 10px;">No chart embedded. Paste your sharing URL above to render Atlas Charts.</span>';
+    _renderStatusMsg(container, "No chart embedded. Paste your sharing URL above to render Atlas Charts.", "#7e90b0");
     return;
   }
-  
-  let src = "";
+
+  let rawSrc = input;
   if (input.includes("<iframe") && input.includes("src=")) {
-    const match = input.match(/src=["']([^"']+)["']/);
-    if (match && match[1]) {
-      src = match[1];
-    }
-  } else {
-    src = input;
+    const match = input.match(/src=["']([^"']+)["']/i);
+    rawSrc = match && match[1] ? match[1].trim() : "";
   }
-  
-  if (src) {
-    container.innerHTML = `<iframe src="${src}" style="background: #0B1329; border: none; border-radius: 4px; width: 100%; height: 100%;" allowfullscreen></iframe>`;
-  } else {
-    container.innerHTML = '<span style="color: #ff1744; text-align: center; padding: 10px;">Invalid URL or iframe tag format.</span>';
+
+  let parsed = null;
+  try {
+    parsed = new URL(rawSrc);
+  } catch (_e) {
+    parsed = null;
   }
+
+  const allowedHost = parsed && (parsed.hostname === "charts.mongodb.com" || parsed.hostname.endsWith(".mongodb.com"));
+  if (!parsed || parsed.protocol !== "https:" || !allowedHost) {
+    _renderStatusMsg(container, "Invalid URL: only https://*.mongodb.com Atlas Charts URLs are permitted.", "#ff1744");
+    return;
+  }
+
+  container.textContent = "";
+  const iframe = document.createElement("iframe");
+  iframe.src = parsed.toString();
+  iframe.referrerPolicy = "no-referrer";
+  iframe.style.cssText = "background: #0B1329; border: none; border-radius: 4px; width: 100%; height: 100%;";
+  iframe.allowFullscreen = true;
+  container.appendChild(iframe);
 };
 
 // ════════════════════════════════════════

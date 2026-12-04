@@ -30,5 +30,6 @@ jobs:
             echo "Error: HF_TOKEN is empty! Make sure you added it exactly as 'HF_TOKEN' in Settings > Secrets and variables > Actions"
             exit 1
           fi
-          git remote add space https://SnippyCodes:$HF_TOKEN@huggingface.co/spaces/SnippyCodes/Libratio
-          git push -f space main
+          AUTH_HEADER=$(printf "SnippyCodes:%s" "$HF_TOKEN" | base64 -w 0)
+          git -c "http.https://huggingface.co/.extraheader=AUTHORIZATION: Basic $AUTH_HEADER" \
+            push -f https://huggingface.co/spaces/SnippyCodes/Libratio main

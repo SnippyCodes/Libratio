@@ -113,19 +113,23 @@ def get_mongodb_mcp_toolset() -> "McpToolset | None":
 
     logger.info(f"Using npx at: {npx_cmd}")
 
+    mcp_env = {
+        k: os.environ[k]
+        for k in ("PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SystemRoot", "TMP", "TEMP")
+        if k in os.environ
+    }
+    mcp_env["MDB_MCP_CONNECTION_STRING"] = MONGO_URI
+
     mcp_toolset = McpToolset(
         connection_params=StdioConnectionParams(
             server_params=StdioServerParameters(
-                # Run the official MongoDB MCP server via npx (auto-downloads)
-                command=npx_cmd,                    # full path works on all OS
+                # Pin official MongoDB MCP package version and pass minimal env
+                command=npx_cmd,
                 args=[
-                    "-y",                           # auto-install without prompting
-                    "mongodb-mcp-server@latest",    # official MongoDB MCP package (new name)
+                    "-y",
+                    "mongodb-mcp-server@3.4.0",
                 ],
-                env={
-                    **os.environ,                    # inherit PATH, NODE, etc.
-                    "MDB_MCP_CONNECTION_STRING": MONGO_URI,  # official env var name
-                },
+                env=mcp_env,
             ),
             timeout=60,  # 60s timeout for initial npx package download on first run
         )
@@ -304,6 +308,38 @@ def _get_mongo_db():
         return None
 
 
+_ALLOWED_TRAJECTORY_FILTER_FIELDS = {
+    "task_id",
+    "scenario_id",
+    "outcome",
+    "model_id",
+    "model_name",
+    "thermal_risk",
+    "episode_id",
+}
+
+
+def _validate_safe_mongo_filter(obj: object) -> dict:
+    """Validate that a MongoDB filter dict contains only allowlisted fields and scalar values."""
+    if not isinstance(obj, dict):
+        raise ValueError("Filter must be a JSON object.")
+    safe: dict = {}
+    for key, val in obj.items():
+        if not isinstance(key, str) or key.startswith("$"):
+            raise ValueError(f"Disallowed MongoDB operator or key: {key}")
+        if key not in _ALLOWED_TRAJECTORY_FILTER_FIELDS:
+            raise ValueError(f"Field '{key}' is not in allowed filter fields.")
+        if isinstance(val, dict):
+            raise ValueError(f"Nested operator expressions are not allowed for '{key}'.")
+        if isinstance(val, list):
+            if any(isinstance(item, (dict, list)) for item in val):
+                raise ValueError(f"Nested list values are not allowed for '{key}'.")
+            safe[key] = {"$in": val[:20]}
+        else:
+            safe[key] = val
+    return safe
+
+
 def query_mongodb_trajectories(filter_json: str = "{}", limit: int = 5) -> dict:
     """
     Query historical training trajectories from MongoDB Atlas.
@@ -313,21 +349,27 @@ def query_mongodb_trajectories(filter_json: str = "{}", limit: int = 5) -> dict:
     This data helps you make better decisions by learning from history.
 
     Args:
-        filter_json: MongoDB filter as JSON string. Use '{}' for all docs, or '{"task_id": "fleet_precision"}' to filter.
-        limit: Maximum number of documents to return (default 5).
+        filter_json: MongoDB filter as JSON string using safe exact-match fields.
+        limit: Maximum number of documents to return (clamped to 1..50, default 5).
 
     Returns:
         Dict with matching trajectory documents from MongoDB Atlas.
     """
+    try:
+        import json as _json
+        raw_filter = _json.loads(filter_json) if filter_json else {}
+        filter_dict = _validate_safe_mongo_filter(raw_filter)
+        safe_limit = max(1, min(int(limit), 50))
+    except Exception as e:
+        return {"error": f"Invalid filter: {e}", "documents": []}
+
     db = _get_mongo_db()
     if db is None:
         return {"error": "MongoDB not connected. Check MONGO_URI in .env", "documents": []}
 
     try:
-        import json as _json
-        filter_dict = _json.loads(filter_json) if filter_json else {}
-        docs = list(db["trajectories"].find(filter_dict, {"_id": 0, "embedding": 0}).limit(limit))
-        logger.info(f"[MongoDB Tool] query_trajectories: filter={filter_json}, found={len(docs)}")
+        docs = list(db["trajectories"].find(filter_dict, {"_id": 0, "embedding": 0}).limit(safe_limit))
+        logger.info(f"[MongoDB Tool] query_trajectories: filter={filter_dict}, found={len(docs)}")
         return {"success": True, "count": len(docs), "documents": docs}
     except Exception as e:
         return {"error": str(e), "documents": []}

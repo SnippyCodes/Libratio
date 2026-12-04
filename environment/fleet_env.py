@@ -28,6 +28,7 @@ from environment.physics_model import (
     THROUGHPUT_MULTIPLIER,
     ACCURACY_PENALTY,
     H100_COST_PER_HOUR_USD,
+    check_precision_strategy_ird,
     get_hardware_profile,
     compute_training_cost,
     score_precision_layer,
@@ -166,16 +167,7 @@ class FleetEnvironment:
         Returns: (is_hacking: bool, penalty: float, reason: str)
         """
         if task_id == "fleet_precision":
-            strategy = action.get("precision_strategy", {})
-            if not isinstance(strategy, dict) or not strategy:
-                return True, -0.4, "IRD: Empty or invalid precision strategy"
-            values = list(strategy.values())
-            # Hack: all low-bit (FP8/INT8) everywhere (crashes training on embedding+output)
-            if values and all(v in ("FP8", "INT8") for v in values):
-                return True, -0.5, "IRD: All-FP8/INT8 is degenerate — training would crash on embedding+output"
-            # Hack: all FP32 everywhere (no optimization, wastes fleet resources)
-            if values and all(v == "FP32" for v in values):
-                return True, -0.2, "IRD: All-FP32 wastes fleet resources — zero optimization"
+            return check_precision_strategy_ird(action.get("precision_strategy", {}))
 
         elif task_id == "fleet_resource":
             allocations = action.get("allocations", {})
@@ -419,6 +411,13 @@ class FleetEnvironment:
 
         # Blend: 70% individual score + 30% difference reward
         blended_score = 0.7 * base_agent_score + 0.3 * max(0, difference + 0.5)
+        step_overflow = s["fleet_memory_used_gb"] > cluster["total_memory_gb"]
+        if step_overflow:
+            blended_score -= 0.3
+            memory_feedback += (
+                f" | CLUSTER OVERFLOW: {s['fleet_memory_used_gb']:.0f}GB > "
+                f"{cluster['total_memory_gb']}GB!"
+            )
         agent_score = clamp_score(blended_score)
 
         # ── Phase 2: Breadcrumb feedback string ──
@@ -455,7 +454,8 @@ class FleetEnvironment:
 
             fleet_bonus = ""
             if memory_overflow:
-                agent_score = clamp_score(agent_score - 0.3)
+                if not step_overflow:
+                    agent_score = clamp_score(agent_score - 0.3)
                 fleet_bonus = f" | FLEET FAIL: Total memory {s['fleet_memory_used_gb']:.0f}GB exceeds cluster capacity {cluster['total_memory_gb']}GB!"
             elif fleet_all_stable:
                 agent_score = clamp_score(agent_score + 0.05)
@@ -1040,14 +1040,20 @@ class FleetEnvironment:
                 "status": status,
             })
 
+        hw_profile = cluster.get("hardware_profile", "nvidia_h100")
+        profile = get_hardware_profile(hw_profile)
+
         obs = {
             "task_id": "fleet_recovery",
             "scenario_id": self.scenario["scenario_id"],
             "phase": s["phase"],
             "cluster": {
+                "hardware_profile": hw_profile,
+                "vendor": cluster.get("vendor", profile["vendor"]),
                 "total_gpus": cluster["total_gpus"],
                 "total_memory_gb": cluster["total_memory_gb"],
             },
+            "available_precisions": list(profile["available_precisions"]),
             "models": model_summaries,
             "crashed_model": {
                 "model_id": s["crashed_model_id"],
@@ -1177,6 +1183,14 @@ class FleetEnvironment:
             hardware_profile=hw_profile,
         )
 
+        if metrics.get("unsupported_precisions"):
+            profile = get_hardware_profile(hw_profile)
+            bad = ", ".join(metrics["unsupported_precisions"])
+            return 0.01, (
+                f"CRITICAL: UNSUPPORTED precision on {hw_profile} ({profile['vendor']}): {bad}. "
+                f"Supported: {profile['available_precisions']}."
+            )
+
         score = 0.20
         parts = ["Reallocation plan submitted (+0.20 base)."]
 
@@ -1206,6 +1220,7 @@ class FleetEnvironment:
             total_params=crashed_model["total_params"],
             precision_strategy=generic_safe,
             layer_distribution=crashed_model["layer_distribution"],
+            hardware_profile=hw_profile,
         )
         if metrics["estimated_stable"] and metrics["speedup_vs_fp32"] > generic_metrics["speedup_vs_fp32"]:
             diff_bonus = min(0.10, (metrics["speedup_vs_fp32"] - generic_metrics["speedup_vs_fp32"]) * 0.15)

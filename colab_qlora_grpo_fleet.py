@@ -23,22 +23,32 @@ install("accelerate")
 install("transformers")
 print("Dependencies installed!")
 
-# ── Step 2: Clone your repo ────────────────────────────────
+# ── Step 2: Clone your repo & check GPU ────────────────────
 import os
 import subprocess
-from datetime import datetime
+import torch
+
+if not torch.cuda.is_available():
+    raise RuntimeError(
+        "No CUDA GPU detected! In Google Colab go to Runtime > Change runtime type > T4 GPU (or L4/A100) and re-run."
+    )
+print(f"GPU detected: {torch.cuda.get_device_name(0)} (bf16={torch.cuda.is_bf16_supported()})")
 
 REPO_URL = "https://github.com/SnippyCodes/Libratio.git"  # <-- UPDATE THIS to your actual GitHub repo URL
 REPO_DIR = "./Libratio"
 
-if not os.path.exists(REPO_DIR):
-    print(f"Cloning repo from {REPO_URL}...")
-    subprocess.check_call(["git", "clone", REPO_URL, REPO_DIR])
+if os.path.exists("environment/fleet_env.py"):
+    print(f"Already inside repo: {os.getcwd()}")
 else:
-    print(f"Repo already exists at {REPO_DIR}")
+    if not os.path.exists(REPO_DIR):
+        print(f"Cloning repo from {REPO_URL}...")
+        subprocess.check_call(["git", "clone", REPO_URL, REPO_DIR])
+    else:
+        print(f"Repo already exists at {REPO_DIR}")
+    os.chdir(REPO_DIR)
 
-os.chdir(REPO_DIR)
-sys.path.insert(0, REPO_DIR)
+if os.getcwd() not in sys.path:
+    sys.path.insert(0, os.getcwd())
 print(f"Working directory: {os.getcwd()}")
 
 # ── Step 3: Verify environment works ───────────────────────
@@ -51,34 +61,30 @@ obs = env.reset("fleet_precision")
 print(f"Environment OK! Scenario: {obs.get('scenario_id', 'unknown')}")
 print(f"Fleet scenarios loaded, cluster: {obs['cluster']['total_gpus']} GPUs")
 
-# ── Step 4: Define reward function ─────────────────────────
+# ── Step 4: Define reward function & multi-task prompt builder ──
+from environment.physics_model import parse_json_object
+from fleet_inference import FLEET_PROMPTS
+from train_fleet import greedy_policy
+
 
 def clamp(x):
     return max(0.01, min(0.99, float(x)))
 
-SYSTEM_PROMPT = """You are an ML infra engineer managing precision for one model in a shared GPU fleet.
 
-RULES:
-- embedding: ALWAYS FP32 (FP8 crashes training)
-- output: ALWAYS FP32 (loss needs full precision)
-- ffn: FP8 is ideal (2.5x speedup, stable)
-- attention: BF16 is optimal (1.85x speedup)
-- layernorm: BF16 is best
-
-Return ONLY valid JSON:
-{"precision_strategy": {"embedding": "FP32", "attention": "BF16", "ffn": "FP8", "layernorm": "BF16", "output": "FP32"}, "reasoning": "..."}"""
-
-
-def build_meta_header(task_id, scenario_id):
-    """Embed deterministic metadata for reward replay."""
-    return f"[META] task_id={task_id}; scenario_id={scenario_id}"
+def build_meta_header(task_id, scenario_id, advance_steps=0):
+    """Embed deterministic metadata for multi-step reward replay."""
+    return f"[META] task_id={task_id}; scenario_id={scenario_id}; advance_steps={advance_steps}"
 
 
 def extract_meta_from_prompt(prompt, fallback_task_id="fleet_precision"):
-    """Extract metadata from prompt text."""
-    text = str(prompt)
+    """Extract metadata from string or chat-message prompt."""
+    if isinstance(prompt, list):
+        text = "\n".join(str(m.get("content", "")) for m in prompt if isinstance(m, dict))
+    else:
+        text = str(prompt)
     task_id = fallback_task_id
     scenario_id = None
+    advance_steps = 0
 
     for line in text.splitlines():
         line = line.strip()
@@ -95,9 +101,11 @@ def extract_meta_from_prompt(prompt, fallback_task_id="fleet_precision"):
                 task_id = val
             elif key == "scenario_id" and val:
                 scenario_id = val
+            elif key == "advance_steps" and val.isdigit():
+                advance_steps = int(val)
         break
 
-    return {"task_id": task_id, "scenario_id": scenario_id}
+    return {"task_id": task_id, "scenario_id": scenario_id, "advance_steps": advance_steps}
 
 
 def completion_to_text(completion):
@@ -112,38 +120,57 @@ def completion_to_text(completion):
     return str(completion)
 
 
-def build_prompts(task_id="fleet_precision", n=128):
-    """Generate diverse training prompts from fleet scenarios."""
+def build_prompts(n=128, tasks=None):
+    """Generate chat-formatted training prompts across all 4 tasks and mid-episode turns."""
+    import random
+
+    task_list = tasks or ["fleet_precision", "fleet_oversight", "fleet_resource", "fleet_recovery"]
     env = FleetEnvironment()
     out = []
-    for _ in range(n):
+    for i in range(n):
+        task_id = task_list[i % len(task_list)]
         obs = env.reset(task_id)
         scenario_id = obs.get("scenario_id", "")
-        meta_header = build_meta_header(task_id, scenario_id)
+
+        # Sample mid-episode steps so the policy sees other_agents, late windows, and recovery phases
+        advance = 0
+        max_advance = 2 if task_id in ("fleet_precision", "fleet_recovery") else (3 if task_id == "fleet_oversight" else 1)
+        target_advance = random.randint(0, max_advance)
+        for _ in range(target_advance):
+            res = env.step(greedy_policy(obs))
+            if res["done"] or not res.get("observation"):
+                break
+            obs = res["observation"]
+            advance += 1
+
+        meta_header = build_meta_header(task_id, scenario_id, advance_steps=advance)
         out.append({
-            "prompt": (
-                f"{meta_header}\n"
-                f"{SYSTEM_PROMPT}\n\n"
-                f"Observation:\n{json.dumps(obs, indent=2, default=str)}\n\n"
-                f"Return JSON action only."
-            ),
+            "prompt": [
+                {"role": "system", "content": FLEET_PROMPTS[task_id]},
+                {
+                    "role": "user",
+                    "content": (
+                        f"{meta_header}\n"
+                        f"Current environment state:\n{json.dumps(obs, indent=2, default=str)}\n\n"
+                        f"Provide your action as JSON."
+                    ),
+                },
+            ]
         })
-    print(f"Generated {len(out)} training prompts")
+    print(f"Generated {len(out)} multi-task chat prompts")
     return out
 
 
 def parse_json_action(text):
     """Extract JSON from model output (handles markdown fences)."""
-    t = text.strip()
-    if "```json" in t:
-        t = t.split("```json", 1)[1].split("```", 1)[0].strip()
-    elif "```" in t:
-        t = t.split("```", 1)[1].split("```", 1)[0].strip()
-    return json.loads(t)
+    parsed = parse_json_object(text)
+    if not parsed:
+        raise ValueError("Invalid or empty JSON action")
+    return parsed
 
 
 def fleet_reward_function(completions, prompts, **kwargs):
-    """GRPO reward: score each completion against fleet environment."""
+    """GRPO reward: replay to the exact step and score against FleetEnvironment."""
     rewards = []
     for completion, prompt in zip(completions, prompts):
         reward = 0.05
@@ -153,7 +180,12 @@ def fleet_reward_function(completions, prompts, **kwargs):
 
             action = parse_json_action(text)
             env = FleetEnvironment()
-            env.reset(meta["task_id"], scenario_id=meta["scenario_id"])
+            obs = env.reset(meta["task_id"], scenario_id=meta["scenario_id"])
+            for _ in range(meta.get("advance_steps", 0)):
+                res = env.step(greedy_policy(obs))
+                if res["done"] or not res.get("observation"):
+                    break
+                obs = res["observation"]
             result = env.step(action)
             r = clamp(result["reward"]["score"]) + 0.03  # bonus for valid JSON
             reward = clamp(r)
@@ -210,9 +242,11 @@ ds = Dataset.from_list([{"prompt": s["prompt"]} for s in samples])
 print(f"Dataset: {len(ds)} samples")
 
 # ── Step 7: Train with GRPO ────────────────────────────────
+import inspect
 from trl import GRPOTrainer, GRPOConfig
 
 OUT_DIR = "./results/qlora_grpo_fleet"
+HAS_BF16 = torch.cuda.is_bf16_supported()
 
 cfg = GRPOConfig(
     output_dir=OUT_DIR,
@@ -225,19 +259,24 @@ cfg = GRPOConfig(
     max_completion_length=256,     # JSON actions are ~100-150 tokens; saves ~30% gen time
     logging_steps=10,
     save_steps=100,                # Less frequent saves = less I/O overhead
-    warmup_ratio=0.1,
-    fp16=False,
-    bf16=True,      # A10G is Ampere — BF16 is faster + better precision than FP16
-    report_to="wandb", # Enabled experimental tracking per hackathon rules
+    warmup_steps=50,               # ~10% of max_steps (warmup_ratio was removed in newer transformers)
+    fp16=not HAS_BF16,
+    bf16=HAS_BF16,                 # Auto-selects BF16 on A10G/L4/RTX5050, FP16 on T4
+    report_to="wandb" if os.getenv("WANDB_API_KEY") else "none",
 )
 
-trainer = GRPOTrainer(
-    model=model,
-    tokenizer=tokenizer,
-    args=cfg,
-    train_dataset=ds,
-    reward_funcs=[fleet_reward_function],
-)
+trainer_kwargs = {
+    "model": model,
+    "args": cfg,
+    "train_dataset": ds,
+    "reward_funcs": [fleet_reward_function],
+}
+if "processing_class" in inspect.signature(GRPOTrainer.__init__).parameters:
+    trainer_kwargs["processing_class"] = tokenizer
+else:
+    trainer_kwargs["tokenizer"] = tokenizer
+
+trainer = GRPOTrainer(**trainer_kwargs)
 
 print("\n" + "=" * 60)
 print("STARTING GRPO TRAINING")
@@ -254,6 +293,10 @@ from datetime import datetime
 
 os.makedirs("./results", exist_ok=True)
 history = trainer.state.log_history
+
+# Always save raw logs regardless of plotting
+with open("./results/training_logs.json", "w") as f:
+    json.dump(history, f, indent=2)
 
 # Merge all log entries sharing the same training step so LR, loss, reward,
 # and completion length stay aligned even when logged in separate events.
@@ -273,9 +316,10 @@ plot_lengths = []
 
 for s in sorted(by_step):
     entry = by_step[s]
-    if entry.get("reward") is not None and entry.get("loss") is not None:
+    rew = entry.get("reward", entry.get("rewards/mean", entry.get("rewards/fleet_reward_function/mean")))
+    if rew is not None and entry.get("loss") is not None:
         plot_steps.append(s)
-        plot_rewards.append(entry["reward"])
+        plot_rewards.append(rew)
         plot_losses.append(entry["loss"])
         plot_lrs.append(entry.get("learning_rate", 0.0))
         cl = entry.get("completion_length", entry.get("completions/mean_length", 0.0))
@@ -330,10 +374,6 @@ if plot_steps:
     len_path = "./results/action_length.png"
     plt.savefig(len_path, dpi=300, bbox_inches="tight")
     plt.close()
-
-    # 5. Save raw JSON data
-    with open("./results/training_logs.json", "w") as f:
-        json.dump(history, f, indent=2)
 
     print(f"\nSaved training artifacts:")
     print(f"  - Reward Curve: {reward_path}")

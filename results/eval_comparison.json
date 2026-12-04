@@ -1,0 +1,72 @@
+{
+  "task_id": "fleet_precision",
+  "scenarios": [
+    "small_fleet",
+    "oversubscribed_fleet",
+    "google_tpu_fleet"
+  ],
+  "by_scenario": {
+    "small_fleet": {
+      "Random Baseline": {
+        "mean_score": 0.6914,
+        "min_score": 0.604,
+        "max_score": 0.8419,
+        "pass_rate_pct": 100.0,
+        "episodes": 3
+      },
+      "Greedy Baseline": {
+        "mean_score": 0.8829,
+        "min_score": 0.8829,
+        "max_score": 0.8829,
+        "pass_rate_pct": 100.0,
+        "episodes": 3
+      }
+    },
+    "oversubscribed_fleet": {
+      "Random Baseline": {
+        "mean_score": 0.7508,
+        "min_score": 0.7069,
+        "max_score": 0.8036,
+        "pass_rate_pct": 100.0,
+        "episodes": 3
+      },
+      "Greedy Baseline": {
+        "mean_score": 0.8771,
+        "min_score": 0.8771,
+        "max_score": 0.8771,
+        "pass_rate_pct": 100.0,
+        "episodes": 3
+      }
+    },
+    "google_tpu_fleet": {
+      "Random Baseline": {
+        "mean_score": 0.6588,
+        "min_score": 0.5117,
+        "max_score": 0.7774,
+        "pass_rate_pct": 66.7,
+        "episodes": 3
+      },
+      "Greedy Baseline": {
+        "mean_score": 0.886,
+        "min_score": 0.886,
+        "max_score": 0.886,
+        "pass_rate_pct": 100.0,
+        "episodes": 3
+      }
+    }
+  },
+  "overall": {
+    "Random Baseline": {
+      "mean_score": 0.7003,
+      "pass_rate_pct": 88.9,
+      "scenarios": 3,
+      "episodes_per_scenario": 3
+    },
+    "Greedy Baseline": {
+      "mean_score": 0.882,
+      "pass_rate_pct": 100.0,
+      "scenarios": 3,
+      "episodes_per_scenario": 3
+    }
+  }
+}

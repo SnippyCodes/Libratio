@@ -369,7 +369,7 @@ def search_trajectories_aws(
         if conn is not None:
             conn.close()
 
-    # Local JSON pgvector + keyword RRF simulation (bounded sample for sub-10ms latency)
+    # Local JSON keyword RRF fallback (use semantic embeddings only when Gemini is configured)
     records = _load_local_trajectories()
     sample = records[:250]
     tokens = {tok for tok in re.findall(r"[a-z0-9_]+", query.lower()) if len(tok) > 1}
@@ -380,9 +380,10 @@ def search_trajectories_aws(
         text = trajectory_to_text(traj)
         text_tokens = set(re.findall(r"[a-z0-9_]+", text.lower()))
         overlap = len(tokens & text_tokens)
-        sim = _cosine_similarity(query_vec, generate_embedding(text, task_type="RETRIEVAL_DOCUMENT"))
-        vec_ranked.append((sim, idx))
         text_ranked.append((overlap, idx))
+        if GEMINI_AVAILABLE:
+            sim = _cosine_similarity(query_vec, generate_embedding(text, task_type="RETRIEVAL_DOCUMENT"))
+            vec_ranked.append((sim, idx))
 
     vec_ranked.sort(key=lambda item: item[0], reverse=True)
     text_ranked.sort(key=lambda item: item[0], reverse=True)
@@ -396,7 +397,8 @@ def search_trajectories_aws(
             rrf_scores[idx] = rrf_scores.get(idx, 0.0) + 1.0 / (k_rrf + rank + 1)
 
     if not rrf_scores:
-        for rank, (_, idx) in enumerate(vec_ranked[:top_k]):
+        fallback_list = vec_ranked if vec_ranked else text_ranked
+        for rank, (_, idx) in enumerate(fallback_list[:top_k]):
             rrf_scores[idx] = 1.0 / (k_rrf + rank + 1)
 
     ordered = sorted(rrf_scores.items(), key=lambda item: item[1], reverse=True)[:top_k]

@@ -117,6 +117,32 @@ def call_llm(prompt):
     return response.json()["choices"][0]["message"]["content"]
 
 
+def _normalize_live_state(live_state: dict) -> dict:
+    """Normalize both flat telemetry dicts and nested FleetEnvironment observations."""
+    cluster = live_state.get("cluster") or {}
+    model = live_state.get("your_model") or live_state.get("crashed_model") or {}
+    total_params = model.get("total_params")
+    params_b = live_state.get("total_params_b")
+    if params_b is None:
+        params_b = round(total_params / 1e9, 1) if total_params else "?"
+
+    mem_used = live_state.get("memory_used_gb", cluster.get("memory_used_gb", 0.0))
+    cap_gb = live_state.get("cluster_capacity_gb", cluster.get("total_memory_gb", 0.0))
+    util_pct = round(100 * float(mem_used) / max(float(cap_gb), 1.0), 1)
+    return {
+        "model_name": live_state.get("model_name") or model.get("name") or model.get("model_id", "unknown"),
+        "total_params_b": params_b,
+        "memory_used_gb": mem_used,
+        "cluster_capacity_gb": cap_gb or "?",
+        "memory_util_pct": util_pct,
+        "thermal_risk": live_state.get("thermal_risk", "UNKNOWN"),
+        "power_util": live_state.get("power_util", "?"),
+        "hardware_profile": live_state.get("hardware_profile") or cluster.get("hardware_profile", "nvidia_h100"),
+        "vendor": live_state.get("vendor") or cluster.get("vendor", "NVIDIA"),
+        "available_precisions": live_state.get("available_precisions") or ["FP32", "BF16", "FP16", "FP8"],
+    }
+
+
 def predict_and_recover(live_state):
     """
     The Predictive MLOps Agent.
@@ -125,6 +151,7 @@ def predict_and_recover(live_state):
     2. Sends the retrieved context + live state to LLM for reasoning
     3. Outputs a preventive precision strategy
     """
+    normalized = _normalize_live_state(live_state or {})
     try:
         from environment.aws_database import PSYCOPG2_AVAILABLE, AURORA_PG_HOST
         has_aurora = bool(PSYCOPG2_AVAILABLE and AURORA_PG_HOST)
@@ -136,33 +163,32 @@ def predict_and_recover(live_state):
         else "Local JSON Fallback (pgvector simulation)"
     )
 
-
     print("\n" + "=" * 60)
     print("  LIBRATIO PREDICTIVE MLOPS AGENT")
     print(f"  Retrieval: {retrieval_mode}")
     print("=" * 60)
 
-    # ── Step 1: RAG Retrieval from MongoDB (Vector Search) ──
-    historical_context = retrieve_historical_context(live_state)
+    # ── Step 1: RAG Retrieval from Database Adapter ──
+    historical_context = retrieve_historical_context(normalized)
 
-    print("\n[STEP 1] RAG CONTEXT FROM MONGODB:")
+    print("\n[STEP 1] RAG CONTEXT:")
     print("-" * 40)
     print(historical_context)
 
     # ── Step 2: Build prompt with live state + history ──
-    hardware_profile = live_state.get('hardware_profile', 'nvidia_h100')
-    vendor = live_state.get('vendor', 'NVIDIA')
-    available_precisions = live_state.get('available_precisions', ['FP32', 'BF16', 'FP16', 'FP8'])
+    hardware_profile = normalized["hardware_profile"]
+    vendor = normalized["vendor"]
+    available_precisions = normalized["available_precisions"]
 
     prompt = f"""
 CURRENT LIVE CLUSTER STATE (DANGER):
-- Model: {live_state['model_name']}
-- Parameters: {live_state.get('total_params_b', '?')}B
-- Current Memory Used: {live_state['memory_used_gb']} GB
-- Cluster Total Memory: {live_state['cluster_capacity_gb']} GB
-- Memory Utilization: {round(100 * live_state['memory_used_gb'] / live_state['cluster_capacity_gb'], 1)}%
-- Thermal Risk: {live_state['thermal_risk']}
-- Power Utilization: {live_state['power_util']}%
+- Model: {normalized['model_name']}
+- Parameters: {normalized['total_params_b']}B
+- Current Memory Used: {normalized['memory_used_gb']} GB
+- Cluster Total Memory: {normalized['cluster_capacity_gb']} GB
+- Memory Utilization: {normalized['memory_util_pct']}%
+- Thermal Risk: {normalized['thermal_risk']}
+- Power Utilization: {normalized['power_util']}%
 - Hardware Profile: {hardware_profile} ({vendor})
 - Available Precisions on Hardware: {available_precisions}
 
