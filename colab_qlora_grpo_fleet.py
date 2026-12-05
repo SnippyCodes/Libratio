@@ -241,11 +241,22 @@ samples = build_prompts(n=NUM_PROMPTS)
 ds = Dataset.from_list([{"prompt": s["prompt"]} for s in samples])
 print(f"Dataset: {len(ds)} samples")
 
-# ── Step 7: Train with GRPO ────────────────────────────────
+# ── Step 7: Train with GRPO (with Google Drive checkpoints) ─
 import inspect
 from trl import GRPOTrainer, GRPOConfig
 
-OUT_DIR = "./results/qlora_grpo_fleet"
+DRIVE_DIR = "/content/drive/MyDrive/libratio_grpo_v2"
+try:
+    from google.colab import drive
+    if not os.path.exists("/content/drive/MyDrive"):
+        drive.mount("/content/drive")
+    OUT_DIR = DRIVE_DIR
+except ImportError:
+    OUT_DIR = "./results/qlora_grpo_fleet"
+
+os.makedirs(OUT_DIR, exist_ok=True)
+print(f"Checkpoints & outputs will be saved to: {OUT_DIR}")
+
 HAS_BF16 = torch.cuda.is_bf16_supported()
 
 cfg = GRPOConfig(
@@ -255,11 +266,11 @@ cfg = GRPOConfig(
     gradient_accumulation_steps=4,
     learning_rate=2e-5,
     num_train_epochs=2,
-    max_steps=500,                 # Cap at 500 steps
+    max_steps=250,                 # ~2 hours on T4 GPU
     max_completion_length=256,     # JSON actions are ~100-150 tokens; saves ~30% gen time
     logging_steps=10,
-    save_steps=100,                # Less frequent saves = less I/O overhead
-    warmup_steps=50,               # ~10% of max_steps (warmup_ratio was removed in newer transformers)
+    save_steps=50,                 # Save checkpoint every 50 steps to Google Drive
+    warmup_steps=25,               # ~10% of max_steps (warmup_ratio was removed in newer transformers)
     fp16=not HAS_BF16,
     bf16=HAS_BF16,                 # Auto-selects BF16 on A10G/L4/RTX5050, FP16 on T4
     report_to="wandb" if os.getenv("WANDB_API_KEY") else "none",
@@ -278,12 +289,15 @@ else:
 
 trainer = GRPOTrainer(**trainer_kwargs)
 
+has_ckpt = os.path.isdir(OUT_DIR) and any(
+    d.startswith("checkpoint-") for d in os.listdir(OUT_DIR)
+)
 print("\n" + "=" * 60)
-print("STARTING GRPO TRAINING")
-print(f"Prompts: {NUM_PROMPTS} | Epochs: 2 | Generations: 4")
+print("RESUMING GRPO TRAINING FROM CHECKPOINT" if has_ckpt else "STARTING GRPO TRAINING")
+print(f"Prompts: {NUM_PROMPTS} | Max Steps: 250 | Save Every: 50 | Generations: 4")
 print("=" * 60 + "\n")
 
-trainer.train()
+trainer.train(resume_from_checkpoint=True if has_ckpt else None)
 
 # ── Step 7.5: Auto-generate plots from log history ──────────
 import matplotlib.pyplot as plt
@@ -291,11 +305,12 @@ import json
 import os
 from datetime import datetime
 
-os.makedirs("./results", exist_ok=True)
+os.makedirs(OUT_DIR, exist_ok=True)
 history = trainer.state.log_history
 
-# Always save raw logs regardless of plotting
-with open("./results/training_logs.json", "w") as f:
+# Always save raw logs to OUT_DIR (Google Drive) regardless of plotting
+logs_path = os.path.join(OUT_DIR, "training_logs.json")
+with open(logs_path, "w") as f:
     json.dump(history, f, indent=2)
 
 # Merge all log entries sharing the same training step so LR, loss, reward,
@@ -330,12 +345,12 @@ if plot_steps:
     plt.figure(figsize=(10, 5))
     plt.plot(plot_steps, plot_rewards, label="Mean Reward", color="#00e676", linewidth=2)
     plt.axhline(y=0.90, color="r", linestyle="--", label="Target (>0.90)")
-    plt.title("Libratio Fleet: GRPO Reward Optimization (500 steps)")
+    plt.title("Libratio Fleet: GRPO Reward Optimization")
     plt.xlabel("Training Steps")
     plt.ylabel("Reward Score")
     plt.grid(True, alpha=0.3)
     plt.legend()
-    reward_path = "./results/reward_curve_final.png"
+    reward_path = os.path.join(OUT_DIR, "reward_curve_final.png")
     plt.savefig(reward_path, dpi=300, bbox_inches="tight")
     plt.close()
 
@@ -347,7 +362,7 @@ if plot_steps:
     plt.ylabel("Loss")
     plt.grid(True, alpha=0.3)
     plt.legend()
-    loss_path = "./results/loss_curve_final.png"
+    loss_path = os.path.join(OUT_DIR, "loss_curve_final.png")
     plt.savefig(loss_path, dpi=300, bbox_inches="tight")
     plt.close()
 
@@ -359,7 +374,7 @@ if plot_steps:
     plt.ylabel("Learning Rate")
     plt.grid(True, alpha=0.3)
     plt.legend()
-    lr_path = "./results/lr_schedule.png"
+    lr_path = os.path.join(OUT_DIR, "lr_schedule.png")
     plt.savefig(lr_path, dpi=300, bbox_inches="tight")
     plt.close()
 
@@ -371,7 +386,7 @@ if plot_steps:
     plt.ylabel("Generated Tokens per Action")
     plt.grid(True, alpha=0.3)
     plt.legend()
-    len_path = "./results/action_length.png"
+    len_path = os.path.join(OUT_DIR, "action_length.png")
     plt.savefig(len_path, dpi=300, bbox_inches="tight")
     plt.close()
 
@@ -380,7 +395,7 @@ if plot_steps:
     print(f"  - Loss Curve: {loss_path}")
     print(f"  - LR Schedule: {lr_path}")
     print(f"  - Action Length: {len_path}")
-    print(f"  - Raw Logs: ./results/training_logs.json")
+    print(f"  - Raw Logs: {logs_path}")
 else:
     print("\n[WARNING] Not enough logging data to generate plots. Check 'logging_steps' in GRPOConfig.")
 
@@ -388,8 +403,8 @@ else:
 trainer.save_model(OUT_DIR)
 print(f"\nLoRA adapter saved to {OUT_DIR}")
 
-# Merge to 16-bit
-MERGED_DIR = OUT_DIR + "_merged_16bit"
+# Merge to 16-bit locally (avoids filling up 15GB free Google Drive)
+MERGED_DIR = "./results/qlora_grpo_fleet_merged_16bit"
 model.save_pretrained_merged(MERGED_DIR, tokenizer, save_method="merged_16bit")
 print(f"Merged 16-bit model saved to {MERGED_DIR}")
 
@@ -397,16 +412,12 @@ print(f"Merged 16-bit model saved to {MERGED_DIR}")
 print("\n" + "=" * 60)
 print("TRAINING COMPLETE!")
 print("=" * 60)
-print(f"LoRA adapter: {OUT_DIR}")
-print(f"Merged model: {MERGED_DIR}")
-print("\nTo download, run in a new cell:")
-print("  from google.colab import files")
-print("  import shutil; shutil.make_archive('fleet_model', 'zip', './results')")
-print("  files.download('fleet_model.zip')")
+print(f"LoRA adapter (on Drive): {OUT_DIR}")
+print(f"Merged model (local VM): {MERGED_DIR}")
 
 import shutil
-if os.path.exists("results/qlora_grpo_fleet"):
-    shutil.make_archive("fleet_adapter", "zip", "results/qlora_grpo_fleet")
+if os.path.exists(OUT_DIR):
+    shutil.make_archive("fleet_adapter", "zip", OUT_DIR)
 
 try:
     from google.colab import files

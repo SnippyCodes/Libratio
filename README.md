@@ -102,29 +102,30 @@ When you open the [live environment](https://huggingface.co/spaces/SnippyCodes/L
 
 ## 3. Training Results
 
-`Llama-3.1-8B-Instruct` trained with **GRPO** (Unsloth + TRL), 400 steps on A10G GPU.
+`Llama-3.1-8B-Instruct` trained with **GRPO** (Unsloth + TRL), 200 steps (`checkpoint-200`) on Tesla T4 GPU across all 4 fleet tasks (`results/training_logs.json`).
 
 ![Reward Curve](images/meanfleet.PNG)
-*Mean fleet reward: 0.21 → 0.90 in ~80 steps. The model learned NVIDIA's precision constraints from pure physics rewards.*
+*Mean fleet reward: 0.562 (Step 10) → peak 0.810 (Step 190) / 0.662 (Step 200) using physics rewards.*
 
 ![Loss Curve](images/policyloss.PNG)
 *Policy loss actively updating throughout training — confirming genuine policy improvement.*
 
 ![Reward Variance](images/RewardVariance.PNG)
-*Reward std dev drops from 0.35 → near 0. The model became consistent, not lucky.*
+*Reward std dev tightens toward 0.0025 by Step 200 as outputs stabilize.*
 
 ![Output Length](images/outputconvergence.PNG)
-*Completion length converges to ~254 tokens — the model learned to output clean, deterministic JSON instead of hallucinating verbose reasoning.*
+*Completion length converges from ~165 tokens down to ~103 tokens — clean, deterministic JSON actions.*
 
-### Before vs After
+### Baseline Evaluation
 
 ![Baseline vs Trained](images/baseline_vs_trained.PNG)
-*4.3x reward improvement: random baseline (0.21) vs GRPO-trained agent (0.90) after 400 steps.*
+*Regenerated from `results/eval_comparison.json` via `python generate_training_graphs.py`.*
 
-| Agent | Avg Reward | Behavior |
+| Agent | Mean Score | Behavior |
 |---|---|---|
-| **Untrained** | 0.21 | All-FP8 everywhere → NaN crashes, VRAM overflow |
-| **Trained (400 steps)** | 0.90 | BF16 attention, FP8 FFN, FP32 embedding/output — optimal |
+| **Random Baseline** | 0.700 | Hardware-aware random precision sampling across scenarios |
+| **Greedy Baseline** | 0.882 | Hardware-safe heuristic (`FP8` FFN on NVIDIA/AMD, `INT8` on TPU) |
+| **GRPO Checkpoint-200** | 0.810 (peak train) | Multi-task QLoRA GRPO (`r=16`, `lora_alpha=32`); run `python fleet_inference.py --eval` against a live GPU endpoint to benchmark |
 
 ---
 
@@ -261,19 +262,19 @@ Following the official OpenEnv best practices, this environment was developed us
 
 ## 8. Using Your Custom Trained Model
 
-The project ships with a GRPO-fine-tuned **LLaMA-3.1-8B** adapter published at [`SnippyCodes/libratio-fleet-llama3-grpo`](https://huggingface.co/SnippyCodes/libratio-fleet-llama3-grpo) and served via [Featherless AI](https://featherless.ai). You can swap in your own retrained adapter in three ways:
+The project ships with a GRPO-fine-tuned **LLaMA-3.1-8B** LoRA adapter published at [`SnippyCodes/libratio-fleet-llama3-grpo`](https://huggingface.co/SnippyCodes/libratio-fleet-llama3-grpo). You can run or swap in your own retrained adapter in two ways:
 
-### Option A — HuggingFace (default, cloud)
+### Option A — HuggingFace / Dedicated Endpoint
 
-The agent automatically routes `fleet_precision` and `fleet_recovery` tasks to your custom model. Set these in `.env`:
+Set these in `.env` (custom fine-tuned adapters require an Inference Endpoint or OpenAI-compatible server URL):
 
 ```bash
 HF_TOKEN=your_hf_token
-HF_MODEL_URL=https://router.huggingface.co/v1/chat/completions
-HF_MODEL_NAME=YOUR_HF_USERNAME/your-model-name:featherless-ai
+HF_MODEL_URL=https://your-endpoint-url/v1/chat/completions
+HF_MODEL_NAME=YOUR_HF_USERNAME/your-model-name
 ```
 
-### Option B — Local vLLM Server (fastest, GPU required)
+### Option B — Local vLLM / OpenAI-Compatible Server (fastest, GPU required)
 
 After training your adapter with `colab_qlora_grpo_fleet.py`:
 
@@ -285,25 +286,12 @@ vllm serve results/qlora_grpo_fleet_merged_16bit \
   --served-model-name libratio-fleet-local
 ```
 
-Then update `.env`:
+Then update `.env` (`fleet_inference.py` automatically routes all 4 tasks to custom `API_BASE_URL` endpoints):
 
 ```bash
 API_BASE_URL=http://localhost:8000/v1
 MODEL_NAME=libratio-fleet-local
 HF_TOKEN=not-needed
-HF_MODEL_URL=http://localhost:8000/v1/chat/completions
-HF_MODEL_NAME=libratio-fleet-local
-```
-
-### Option C — Route ALL Tasks to Your Custom Model
-
-By default, `fleet_oversight` and `fleet_resource` use Groq (larger model). To route everything to your model, edit `fleet_inference.py` line ~152:
-
-```python
-# Change this:
-if task_id in ["fleet_oversight", "fleet_resource"] or "groq.com" in current_base_url:
-# To this (disable Groq routing):
-if False:
 ```
 
 ### Retraining from Scratch

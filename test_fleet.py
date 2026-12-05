@@ -150,6 +150,11 @@ def test_invalid_inputs_never_crash():
     score, _ = score_precision_layer("ffn", "INVALID")
     assert score == 0.01
 
+    # Non-string root_cause/diagnosed_model dicts from LLM outputs must not raise AttributeError
+    env.reset("fleet_recovery")
+    r_dict_rc = env.step({"diagnosed_model": {"id": "model_a"}, "root_cause": {"layer": "embedding"}})
+    assert 0.01 <= r_dict_rc["reward"]["score"] <= 0.99
+
 
 def test_training_log_metric_alignment(tmp_path):
     import json

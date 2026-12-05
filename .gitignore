@@ -52,3 +52,8 @@ generate_chart.py
 
 # --- Scratch directory ---
 scratch/
+
+# --- Model checkpoints & merged weights (too large for Git) ---
+checkpoint-*/
+results/qlora_grpo_fleet*/
+fleet_adapter.zip

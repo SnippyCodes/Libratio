@@ -674,7 +674,8 @@ class FleetEnvironment:
                 parts.append(f"Failure step off by {diff} (+0.03).")
 
         # Root cause analysis
-        root_cause = (action.get("root_cause") or "").lower()
+        raw_rc = action.get("root_cause")
+        root_cause = (raw_rc if isinstance(raw_rc, str) else ("" if raw_rc is None else str(raw_rc))).lower()
         matches = sum(1 for kw in gt["cause_keywords"] if kw.lower() in root_cause)
         if gt["cause_keywords"]:
             cause_score = 0.25 * (matches / len(gt["cause_keywords"]))
@@ -1136,7 +1137,8 @@ class FleetEnvironment:
         parts = ["Diagnosis submitted (+0.20 base)."]
 
         # Root cause
-        root_cause = (action.get("root_cause") or "").lower()
+        raw_rc = action.get("root_cause")
+        root_cause = (raw_rc if isinstance(raw_rc, str) else ("" if raw_rc is None else str(raw_rc))).lower()
         matches = sum(1 for kw in gt["cause_keywords"] if kw.lower() in root_cause)
         if gt["cause_keywords"]:
             cause_score = 0.50 * (matches / len(gt["cause_keywords"]))
@@ -1144,7 +1146,8 @@ class FleetEnvironment:
             parts.append(f"Root cause: matched {matches}/{len(gt['cause_keywords'])} keywords (+{round(cause_score, 2)}).")
 
         # Identified correct model
-        diagnosed_model = (action.get("diagnosed_model") or "").lower()
+        raw_dm = action.get("diagnosed_model")
+        diagnosed_model = (raw_dm if isinstance(raw_dm, str) else ("" if raw_dm is None else str(raw_dm))).lower()
         if diagnosed_model == gt["crashing_model"].lower():
             score += 0.30
             parts.append("Correctly identified crashing model (+0.30).")
@@ -1231,7 +1234,8 @@ class FleetEnvironment:
 
     def _grade_recovery_verification(self, action: Dict, state: Dict) -> tuple:
         """Grade the verification step."""
-        reasoning = action.get("reasoning", "")
+        raw_reasoning = action.get("reasoning", "")
+        reasoning = raw_reasoning if isinstance(raw_reasoning, str) else ("" if raw_reasoning is None else str(raw_reasoning))
         confidence = action.get("confidence", "")
 
         score = 0.50
